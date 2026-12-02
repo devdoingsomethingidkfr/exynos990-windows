@@ -1,0 +1,72 @@
+;
+; r8skeys.inf - side keys of the Exynos 990 Galaxy S20 phones (ACPI\RWOA0006):
+; volume up/down as a HID consumer control, power as the Windows key,
+; power + volume down as Ctrl+Alt+Del.
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ProviderName%
+CatalogFile = r8skeys.cat
+DriverVer   = 12/02/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+r8skeys.sys = 1,,
+
+[Manufacturer]
+%ProviderName% = Standard,NTarm64.10.0...16299
+
+[Standard.NTarm64.10.0...16299]
+%DeviceDesc% = R8sKeys_Install, ACPI\RWOA0006
+
+[R8sKeys_Install.NT]
+CopyFiles = R8sKeys_CopyFiles
+
+[R8sKeys_CopyFiles]
+r8skeys.sys
+
+[R8sKeys_Install.NT.HW]
+AddReg = R8sKeys_HW_AddReg
+
+[R8sKeys_HW_AddReg]
+HKR,,"LowerFilters",0x00010000,"r8skeys"
+
+[R8sKeys_Install.NT.Services]
+AddService = r8skeys, 0x00000000, R8sKeys_Service
+AddService = mshidkmdf, 0x00000002, MsHidKmdf_Service   ; SPSVCINST_ASSOCSERVICE: the function driver
+
+[R8sKeys_Service]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\r8skeys.sys
+
+[MsHidKmdf_Service]
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\mshidkmdf.sys
+
+[R8sKeys_Install.NT.Wdf]
+KmdfService = r8skeys, R8sKeys_WdfSection
+
+[R8sKeys_WdfSection]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+ProviderName = "r8s-woa"
+DiskName     = "r8s-woa keys driver disk"
+DeviceDesc   = "Galaxy S20 side keys"
+ServiceDesc  = "r8s-woa side keys"

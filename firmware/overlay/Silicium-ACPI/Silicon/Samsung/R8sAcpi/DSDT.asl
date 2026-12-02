@@ -129,6 +129,19 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "SAMSUN", "S5E9830 ", 4)
         }
 
         //
+        // r8s-woa: side keys (all Exynos 990 S20s: volume up gpa0-3, volume down gpa0-4,
+        // power gpa2-4, active low). r8skeys.sys polls the ALIVE pin controller, which TSC0
+        // already lists in its _CRS, so this device claims nothing and maps it itself.
+        //
+        Device (KEYS)
+        {
+            Name (_HID, "RWOA0006")
+            Name (_UID, 0)
+
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+        }
+
+        //
         // r8s-woa: UFS host controller (Samsung UFSHCI @ 0x13100000; DT ufs@0x13100000:
         // HCI +0x000, vendor +0x1100, GIC SPI 321 = GSIV 353; dma-coherent). Driven by
         // r8sufs.sys, polled, on the link UEFI's UfsDxe brought up.
