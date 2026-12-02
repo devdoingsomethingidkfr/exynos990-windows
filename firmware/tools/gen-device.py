@@ -74,6 +74,14 @@ STATIC
 VOID
 R8sSortAndMergeHoles (VOID)
 {
+  // A hole past the end of RAM would make the walk below add memory that isn't there.
+  for (UINTN i = 0; i < ARRAY_SIZE (HoleRange); i++) {
+    if (HoleRange[i].Address >= MemoryEnd || HoleRange[i].Length == 0) {
+      HoleRange[i].Address = 0;
+      HoleRange[i].Length  = 0;
+    }
+  }
+
   for (UINTN i = 0; i < ARRAY_SIZE (HoleRange); i++) {
     for (UINTN j = i + 1; j < ARRAY_SIZE (HoleRange); j++) {
       BOOLEAN Swap = (HoleRange[i].Address == 0 && HoleRange[j].Address != 0) ||
