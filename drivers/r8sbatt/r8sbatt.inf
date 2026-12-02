@@ -1,0 +1,60 @@
+;
+; r8sbatt.inf - battery of the Exynos 990 Galaxy S20 phones (ACPI\RWOA0007):
+; MAX77705 fuel gauge and charger, read over bit-banged HSI2C_7.
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Battery
+ClassGuid   = {72631e54-78a4-11d0-bcf7-00aa00b7b32a}
+Provider    = %ProviderName%
+CatalogFile = r8sbatt.cat
+DriverVer   = 12/02/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+r8sbatt.sys = 1,,
+
+[Manufacturer]
+%ProviderName% = Standard,NTarm64.10.0...16299
+
+[Standard.NTarm64.10.0...16299]
+%DeviceDesc% = R8sBatt_Install, ACPI\RWOA0007
+
+[R8sBatt_Install.NT]
+CopyFiles = R8sBatt_CopyFiles
+Include   = battery.inf
+Needs     = Battery_Inst
+
+[R8sBatt_CopyFiles]
+r8sbatt.sys
+
+[R8sBatt_Install.NT.Services]
+AddService = r8sbatt, 0x00000002, R8sBatt_Service      ; SPSVCINST_ASSOCSERVICE
+
+[R8sBatt_Service]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\r8sbatt.sys
+
+[R8sBatt_Install.NT.Wdf]
+KmdfService = r8sbatt, R8sBatt_WdfSection
+
+[R8sBatt_WdfSection]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+ProviderName = "r8s-woa"
+DiskName     = "r8s-woa battery driver disk"
+DeviceDesc   = "Galaxy S20 battery (MAX77705)"
+ServiceDesc  = "r8s-woa battery"

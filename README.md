@@ -71,6 +71,7 @@ Details and the things to verify on hardware: [docs/porting-notes.md](docs/porti
 | `r8sufs` | `ACPI\RWOA0004`, UFSHCI at 0x13100000 | Storport miniport. Takes over the controller UEFI left running (no link reset), one slot, polled, bounce buffer. Writes only inside the GPT partitions `esp` and `win`. Presents Samsung's GPT to Windows with HeaderSize 92 (Windows rejects Samsung's 512) and the Android partitions hidden. |
 | `r8stouch` | `ACPI\RWOA0003` Zinitix ZT7650 (S20 FE), `ACPI\RWOA0005` Samsung LSI S6SY79A (S20/S20+/Ultra) | KMDF HID minidriver, bit-banged I2C, polled. Absolute mouse by default, multi-touch mode available. |
 | `r8skeys` | `ACPI\RWOA0006`, side keys (all phones) | KMDF HID minidriver, polled GPIOs: volume keys = volume, power = Windows key, power + volume down = Ctrl+Alt+Del. Untested. |
+| `r8sbatt` | `ACPI\RWOA0007`, battery (all phones) | KMDF battery miniclass: MAX77705 fuel gauge + charger over bit-banged HSI2C_7, read only. Battery %, charging, voltage, time left. Untested. |
 | `r8slog` | `ACPI\RWOA0002`, reserved RAM | Windows -> firmware log across a warm restart (5 copies, majority vote), bugcheck codes, the UFS driver's command log; restarts through the PMU (no PSCI SYSTEM_RESET in Samsung's EL3). |
 
 ## Repo layout
