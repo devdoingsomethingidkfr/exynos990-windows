@@ -196,6 +196,7 @@ def acpi(mu: Path, code: str, dev: dict):
     t = (sil / "DSDT.asl").read_text()
     t = sub_once(t, r'(Device \(TSC0\)\s*\{\s*Name \(_HID, )"RWOA0003"', r'\1"RWOA0005"', "TSC0 _HID")
     t = t.replace("touch screen, Zinitix ZT7650 at I2C 0x20", "touch screen, Samsung LSI S6SY79A (sec_ts) at I2C 0x48")
+    t = t.replace("Power: gpm21-0 (tsp_ldo_en).", "Power: S2DOS05 LDO2/3 (boot-on).")
     t = t.replace("Galaxy S20 FE (r8s)", "Galaxy S20 / S20+ / S20 Ultra (x1s, y2s, z3s)")
     (sects / "DSDT.asl").write_text(t)
 
