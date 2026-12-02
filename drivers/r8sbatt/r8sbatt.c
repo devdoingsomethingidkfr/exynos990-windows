@@ -587,8 +587,8 @@ EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     UNREFERENCED_PARAMETER(Translated);
     if (ctx->Gpp1 != NULL) {
         /* Hand the pins back as inputs. */
-        RELEASE(ctx->PinScl);
-        RELEASE(ctx->PinSda);
+        Func(ctx, ctx->PinScl, FUNC_INPUT);
+        Func(ctx, ctx->PinSda, FUNC_INPUT);
         MmUnmapIoSpace((PVOID)(ctx->Gpp1 - BANK_GPP1), PINCTRL_SIZE);
         ctx->Gpp1 = NULL;
     }
