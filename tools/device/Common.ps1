@@ -1,4 +1,4 @@
-# Shared helpers for the r8s-woa device scripts. Dot-source, don't run.
+# Shared helpers for the device scripts (Exynos 990 Galaxy S20 phones). Dot-source, don't run.
 # All scripts talk to the phone over adb while it is booted into TWRP.
 
 $ErrorActionPreference = "Stop"
@@ -43,6 +43,30 @@ function Invoke-PhoneShell([string]$Command) {
     return $r.Out
 }
 
+# Exynos 990 phones these scripts support (firmware/devices.toml). Key: TWRP's
+# ro.product.device; Model: the start of ro.boot.bootloader (e.g. G780FXXSOFYJ1).
+$script:Devices = [ordered]@{
+    r8s    = @{ Name = "Galaxy S20 FE";       Model = "G780F"; Tested = $true  }
+    x1slte = @{ Name = "Galaxy S20";          Model = "G980F"; Tested = $false }
+    x1s    = @{ Name = "Galaxy S20 5G";       Model = "G981B"; Tested = $false }
+    y2slte = @{ Name = "Galaxy S20+";         Model = "G985F"; Tested = $false }
+    y2s    = @{ Name = "Galaxy S20+ 5G";      Model = "G986B"; Tested = $false }
+    z3s    = @{ Name = "Galaxy S20 Ultra 5G"; Model = "G988B"; Tested = $false }
+}
+$script:Device = $null   # codename, set by Assert-R8sInRecovery
+
+# Codename of the phone in TWRP, from ro.product.device, else from the bootloader version.
+function Get-PhoneCodename([string]$ProductDevice, [string]$Bootloader) {
+    $d = $ProductDevice.Trim().ToLower()
+    if ($script:Devices.Contains($d)) { return $d }
+    foreach ($k in $script:Devices.Keys) {
+        if ($Bootloader.ToUpper().StartsWith($script:Devices[$k].Model)) { return $k }
+    }
+    return $null
+}
+
+# Checks the phone is in TWRP and is a supported Exynos 990 S20. Sets $script:Device and
+# returns the bootloader version. (Name kept from when only r8s was supported.)
 function Assert-R8sInRecovery {
     Write-Host "Using adb: $script:Adb"
     $r = Invoke-AdbRaw @("get-state")
@@ -52,11 +76,34 @@ function Assert-R8sInRecovery {
     }
 
     $device = Invoke-PhoneShell "getprop ro.product.device"
-    if ($device -notmatch "r8s") { throw "Connected device is '$device', not r8s. Refusing to continue." }
-
     $bl = Invoke-PhoneShell "getprop ro.boot.bootloader"
-    Write-Host "Device: $device  Bootloader: $bl"
+    $code = Get-PhoneCodename $device $bl
+    if (-not $code) {
+        $list = ($script:Devices.Keys | ForEach-Object { "$_ ($($script:Devices[$_].Name), SM-$($script:Devices[$_].Model))" }) -join ", "
+        throw "Connected device is '$device' (bootloader '$bl'), not a supported Exynos 990 phone: $list. Refusing to continue."
+    }
+    $script:Device = $code
+    Write-Host "Device: $code ($($script:Devices[$code].Name))  Bootloader: $bl"
+    if (-not $script:Devices[$code].Tested) {
+        Write-Warning "$($script:Devices[$code].Name) support is untested: the UEFI and drivers are built for it, but nobody has booted Windows on one yet."
+    }
     return $bl
+}
+
+# The UEFI ESP image for this phone (Shell + R8sDiag + R8sTrace). Its content is the same
+# for every device, so any build's esp-*.img.gz works; this phone's own is preferred.
+function Find-EspImage([string]$Flavor = "RELEASE") {
+    $dev = if ($script:Device) { $script:Device } else { "r8s" }
+    $candidates = @(
+        "$script:DefaultDataDir\out\esp-$dev.img.gz",
+        "$script:DefaultDataDir\Mu-$dev-$Flavor\esp-$dev.img.gz",
+        "$script:DefaultDataDir\Mu-$dev-RELEASE\esp-$dev.img.gz"
+    )
+    foreach ($k in $script:Devices.Keys) {
+        $candidates += "$script:DefaultDataDir\Mu-$k-$Flavor\esp-$k.img.gz", "$script:DefaultDataDir\Mu-$k-RELEASE\esp-$k.img.gz"
+    }
+    foreach ($c in $candidates) { if (Test-Path $c) { return $c } }
+    throw "No ESP image found (looked for esp-$dev.img.gz in $script:DefaultDataDir\out and $script:DefaultDataDir\Mu-$dev-$Flavor). It comes with the GitHub Actions UEFI build; pass -EspImage."
 }
 
 function Get-PartitionNode([string]$Name) {

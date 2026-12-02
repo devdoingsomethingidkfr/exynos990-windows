@@ -1,5 +1,7 @@
 ;
-; r8stouch.inf - Galaxy S20 FE (r8s) Zinitix ZT7650 touchscreen (ACPI\RWOA0003)
+; r8stouch.inf - Exynos 990 Galaxy S20 touchscreens:
+;   ACPI\RWOA0003  Galaxy S20 FE (r8s), Zinitix ZT7650
+;   ACPI\RWOA0005  Galaxy S20 / S20+ / S20 Ultra (x1s, y2s, z3s), Samsung LSI S6SY79A (sec_ts)
 ;
 ; r8stouch.sys talks to the controller (bit-banged I2C on the pinctrl GPIOs)
 ; and is a lower filter under the inbox mshidkmdf.sys, which turns it into a
@@ -31,6 +33,7 @@ r8stouch.sys = 1,,
 
 [Standard.NTarm64.10.0...16299]
 %DeviceDesc% = R8sTouch_Install, ACPI\RWOA0003
+%SecTsDesc%  = SecTs_Install, ACPI\RWOA0005
 
 [R8sTouch_Install.NT]
 CopyFiles = R8sTouch_CopyFiles
@@ -64,6 +67,23 @@ ServiceBinary = %12%\mshidkmdf.sys
 [R8sTouch_Install.NT.Wdf]
 KmdfService = r8stouch, R8sTouch_WdfSection
 
+; Samsung LSI sec_ts: same driver, told which chip through Device Parameters\Chip = 1.
+[SecTs_Install.NT]
+CopyFiles = R8sTouch_CopyFiles
+
+[SecTs_Install.NT.HW]
+AddReg = R8sTouch_HW_AddReg, SecTs_HW_AddReg
+
+[SecTs_HW_AddReg]
+HKR,"Device Parameters","Chip",0x00010001,1
+
+[SecTs_Install.NT.Services]
+AddService = r8stouch, 0x00000000, R8sTouch_Service
+AddService = mshidkmdf, 0x00000002, MsHidKmdf_Service
+
+[SecTs_Install.NT.Wdf]
+KmdfService = r8stouch, R8sTouch_WdfSection
+
 [R8sTouch_WdfSection]
 KmdfLibraryVersion = $KMDFVERSION$
 
@@ -71,4 +91,5 @@ KmdfLibraryVersion = $KMDFVERSION$
 ProviderName = "r8s-woa"
 DiskName     = "r8s-woa touch driver disk"
 DeviceDesc   = "Galaxy S20 FE touch screen (Zinitix ZT7650)"
-ServiceDesc  = "r8s-woa touch screen (ZT7650)"
+SecTsDesc    = "Galaxy S20 touch screen (Samsung LSI S6SY79A)"
+ServiceDesc  = "r8s-woa touch screen"

@@ -1,6 +1,13 @@
 /*
- * r8stouch.sys - Galaxy S20 FE (r8s) touchscreen for Windows (KMDF HID minidriver).
+ * r8stouch.sys - Exynos 990 Galaxy S20 touchscreens for Windows (KMDF HID minidriver).
  *
+ * Two controllers, both on the HSI2C_15 pins (gpp5-6 SCL, gpp5-7 SDA) with the
+ * attention line on gpa1-0, picked by the INF from the ACPI ID (registry "Chip"):
+ *   ACPI\RWOA0003  Zinitix ZT7650 at 0x20         Galaxy S20 FE (r8s), tested
+ *   ACPI\RWOA0005  Samsung LSI S6SY79A (sec_ts)   Galaxy S20 / S20+ / S20 Ultra
+ *                  at 0x48                         (x1s, y2s, z3s), UNTESTED
+ *
+ * S20 FE:
  * The panel's controller is a Zinitix ZT7650 at I2C address 0x20 on the pins
  * of HSI2C_15 (gpp5-6 SCL, gpp5-7 SDA). As in the r8sios XNU driver
  * (xnu/files/bsd/dev/redwood_zinitix.c, which works on this phone), the bus
@@ -8,6 +15,16 @@
  * pin an output at 0 and let go by making it an input. No I2C controller, no
  * clocks. Power: the 3.0 V "tsp_ldo_en" regulator, enabled by gpm21-0.
  * Attention: gpa1-0 reads low while events are queued; the driver polls it.
+ *
+ * S20 / S20+ / S20 Ultra: the S6SY79A is powered by S2DOS05 LDO2/LDO3
+ * ("tsp_io"/"tsp_avdd", regulator-boot-on), which the bootloader leaves on, so
+ * there is no power control here. Protocol as in Samsung's sec_ts driver
+ * (drivers/input/touchscreen/sec_ts/y79a): one-byte commands; a read is the
+ * command, a stop (the HSI2C runs "stop-after-trans" for LSI ICs) and a read.
+ * 0x55 boot status (0x20 = app mode), 0x12 reset, 0x10 sense on, 0x62 clear
+ * the event stack, 0x60 one 16-byte event, 0x61 the remaining events. The
+ * coordinate event has the ZT7650 layout, but touch ids start at 1 and the
+ * count of events still queued is byte 7 bits 4:0. Coordinates are 0..4095.
  *
  * Binds to ACPI\RWOA0003 (DSDT \_SB.TSC0); _CRS: the PERIC1, ALIVE and CMGP
  * pinctrl blocks. Installed as a lower filter under mshidkmdf.sys, which
@@ -48,6 +65,21 @@
 #define PIN_LDO             0
 
 #define ZT_ADDR             0x20
+
+#define CHIP_ZINITIX        0
+#define CHIP_SECTS          1
+
+#define SEC_ADDR                0x48
+#define SEC_CMD_SENSE_ON        0x10
+#define SEC_CMD_SW_RESET        0x12
+#define SEC_READ_DEVICE_ID      0x22
+#define SEC_READ_BOOT_STATUS    0x55
+#define SEC_READ_ONE_EVENT      0x60
+#define SEC_READ_ALL_EVENT      0x61
+#define SEC_CMD_CLEAR_EVENTS    0x62
+#define SEC_STATUS_APP_MODE     0x20
+#define SEC_MAX_EVENTS          31
+#define SEC_MAX_COORD           4096
 
 #define ZT_CMD_SWRESET          0x0000
 #define ZT_CMD_CLEAR_INT        0x0003
@@ -226,6 +258,8 @@ typedef struct _DEVICE_CONTEXT {
     KEVENT      StopEvent;
     BOOLEAN     TimerResSet;
     ULONG       ResX, ResY;
+    ULONG       Chip;               /* CHIP_ZINITIX or CHIP_SECTS (registry "Chip", from the INF) */
+    UCHAR       Addr;               /* 7-bit I2C address */
     FINGER      Finger[ZT_MAX_FINGERS];
     ULONG       Reads, Events, FailedReads;
     volatile LONG Ioctl[10];        /* HID IOCTLs seen, by kind (see IoctlIndex) */
@@ -385,12 +419,12 @@ BbXfer(PDEVICE_CONTEXT Ctx, const UCHAR *W, ULONG WLen, UCHAR *R, ULONG RLen)
 
     BbStart(Ctx);
     if (WLen == 0) {
-        ok = BbWriteByte(Ctx, (UCHAR)((ZT_ADDR << 1) | 1));
+        ok = BbWriteByte(Ctx, (UCHAR)((Ctx->Addr << 1) | 1));
         for (i = 0; ok && i < RLen; i++) {
             R[i] = BbReadByte(Ctx, (BOOLEAN)(i + 1 < RLen));
         }
     } else {
-        ok = BbWriteByte(Ctx, (UCHAR)(ZT_ADDR << 1));
+        ok = BbWriteByte(Ctx, (UCHAR)(Ctx->Addr << 1));
         for (i = 0; ok && i < WLen; i++) {
             ok = BbWriteByte(Ctx, W[i]);
         }
@@ -521,6 +555,68 @@ ZtInit(PDEVICE_CONTEXT Ctx)
     return TRUE;
 }
 
+/* ---------------------------------------------------------------- Samsung LSI sec_ts protocol */
+
+static BOOLEAN
+SecCmd(PDEVICE_CONTEXT Ctx, UCHAR Cmd)
+{
+    return BbXfer(Ctx, &Cmd, 1, NULL, 0);
+}
+
+static BOOLEAN
+SecRead(PDEVICE_CONTEXT Ctx, UCHAR Cmd, UCHAR *Buf, ULONG Len)
+{
+    if (!SecCmd(Ctx, Cmd)) {
+        return FALSE;
+    }
+    KeStallExecutionProcessor(READ_PAUSE_US);
+    return BbXfer(Ctx, NULL, 0, Buf, Len);
+}
+
+static BOOLEAN
+SecInit(PDEVICE_CONTEXT Ctx)
+{
+    UCHAR status = 0, id[5] = { 0 };
+    ULONG i;
+
+    if (!SecRead(Ctx, SEC_READ_BOOT_STATUS, &status, 1)) {
+        SetValue(Ctx, L"State", 3);         /* no ACK at 0x48 */
+        return FALSE;
+    }
+    SetValue(Ctx, L"BootStatus", status);
+    if (status != SEC_STATUS_APP_MODE) {
+        /* Not running its firmware (yet): reset it and give it time to boot. */
+        (VOID)SecCmd(Ctx, SEC_CMD_SW_RESET);
+        SleepMs(300);
+        for (i = 0; i < 10 && status != SEC_STATUS_APP_MODE; i++) {
+            (VOID)SecRead(Ctx, SEC_READ_BOOT_STATUS, &status, 1);
+            if (status != SEC_STATUS_APP_MODE) {
+                SleepMs(50);
+            }
+        }
+        SetValue(Ctx, L"BootStatus", status);
+        if (status != SEC_STATUS_APP_MODE) {
+            SetValue(Ctx, L"State", 4);     /* stays in boot mode: no firmware? */
+            return FALSE;
+        }
+    }
+    if (SecRead(Ctx, SEC_READ_DEVICE_ID, id, sizeof(id))) {
+        SetValue(Ctx, L"ChipCode", ((ULONG)id[0] << 16) | ((ULONG)id[1] << 8) | id[2]);
+        SetValue(Ctx, L"Revision", ((ULONG)id[3] << 8) | id[4]);
+    }
+    if (!SecCmd(Ctx, SEC_CMD_SENSE_ON)) {
+        SetValue(Ctx, L"State", 5);
+        return FALSE;
+    }
+    SleepMs(10);
+    (VOID)SecCmd(Ctx, SEC_CMD_CLEAR_EVENTS);
+    Ctx->ResX = SEC_MAX_COORD;
+    Ctx->ResY = SEC_MAX_COORD;
+    SetValue(Ctx, L"ResolutionX", Ctx->ResX);
+    SetValue(Ctx, L"ResolutionY", Ctx->ResY);
+    return TRUE;
+}
+
 /* ---------------------------------------------------------------- reports */
 
 static USHORT
@@ -537,6 +633,12 @@ HandleEvent(PDEVICE_CONTEXT Ctx, const UCHAR *E)
     ULONG eid = E[0] & 3, slot = (E[0] >> 2) & 0xF, action = E[0] >> 6;
     ULONG x = ((ULONG)E[1] << 4) | (E[3] >> 4), y = ((ULONG)E[2] << 4) | (E[3] & 0xF);
 
+    if (Ctx->Chip == CHIP_SECTS) {          /* sec_ts touch ids start at 1 */
+        if (slot == 0) {
+            return;
+        }
+        slot--;
+    }
     if (eid != 0 || slot >= ZT_MAX_FINGERS) {
         return;
     }
@@ -637,12 +739,66 @@ SendReports(PDEVICE_CONTEXT Ctx)
     }
 }
 
+static VOID
+ReleaseAll(PDEVICE_CONTEXT Ctx)
+{
+    ULONG i;
+
+    for (i = 0; i < ZT_MAX_FINGERS; i++) {
+        if (Ctx->Finger[i].Down) {
+            Ctx->Finger[i].Down = FALSE;
+            Ctx->Finger[i].Lifted = TRUE;
+        }
+    }
+}
+
+static BOOLEAN
+SecReadPoints(PDEVICE_CONTEXT Ctx)
+{
+    static UCHAR ev[SEC_MAX_EVENTS * ZT_EVENT_SIZE];   /* only the touch thread uses it */
+    ULONG left, i;
+
+    Ctx->Reads++;
+    if (!SecRead(Ctx, SEC_READ_ONE_EVENT, ev, ZT_EVENT_SIZE)) {
+        Ctx->FailedReads++;
+        return FALSE;
+    }
+    if (ev[0] == 0) {
+        return TRUE;                        /* nothing queued */
+    }
+    if ((ev[0] & 3) == 3) {                 /* error event: start over */
+        (VOID)SecCmd(Ctx, SEC_CMD_CLEAR_EVENTS);
+        ReleaseAll(Ctx);
+        SendReports(Ctx);
+        return TRUE;
+    }
+    left = ev[7] & 0x1F;
+    if (left > SEC_MAX_EVENTS - 1) {        /* overflow, as Samsung's driver handles it */
+        (VOID)SecCmd(Ctx, SEC_CMD_CLEAR_EVENTS);
+        ReleaseAll(Ctx);
+        SendReports(Ctx);
+        return TRUE;
+    }
+    if (left != 0 && !SecRead(Ctx, SEC_READ_ALL_EVENT, ev + ZT_EVENT_SIZE, left * ZT_EVENT_SIZE)) {
+        left = 0;
+    }
+    for (i = 0; i <= left; i++) {
+        HandleEvent(Ctx, ev + i * ZT_EVENT_SIZE);
+    }
+    Ctx->Events += left + 1;
+    SendReports(Ctx);
+    return TRUE;
+}
+
 static BOOLEAN
 ReadPoints(PDEVICE_CONTEXT Ctx)
 {
     UCHAR first[ZT_EVENT_SIZE], rest[ZT_EVENT_SIZE * (ZT_MAX_FINGERS - 1)];
     ULONG left = 0, i;
 
+    if (Ctx->Chip == CHIP_SECTS) {
+        return SecReadPoints(Ctx);
+    }
     Ctx->Reads++;
     if (!ZtRead(Ctx, ZT_REG_POINT_STATUS, first, sizeof(first), READ_PAUSE_US)) {
         Ctx->FailedReads++;
@@ -713,10 +869,14 @@ TouchThread(PVOID Context)
 
     for (attempt = 1; attempt <= 5 && !ready; attempt++) {
         SetValue(ctx, L"Attempts", attempt);
-        ZtPower(ctx, (BOOLEAN)(attempt > 1));
+        if (ctx->Chip == CHIP_ZINITIX) {
+            ZtPower(ctx, (BOOLEAN)(attempt > 1));
+        } else if (attempt > 1) {
+            SleepMs(200);                    /* no power switch: just give it time */
+        }
         if (!BbSetup(ctx)) {
             SetValue(ctx, L"State", 2);      /* bus held low */
-        } else if (ZtInit(ctx)) {
+        } else if (ctx->Chip == CHIP_SECTS ? SecInit(ctx) : ZtInit(ctx)) {
             ready = TRUE;
         }
         if (!ready && KeWaitForSingleObject(&ctx->StopEvent, Executive, KernelMode, FALSE, &idle) == STATUS_SUCCESS) {
@@ -793,18 +953,28 @@ EvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
     ctx->ResX = 1080;
     ctx->ResY = 2400;
     ctx->Mode = MODE_MOUSE;
+    ctx->Chip = CHIP_ZINITIX;
     {
         WDFKEY key;
         UNICODE_STRING name;
-        ULONG mode;
+        ULONG mode, chip;
 
         if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
             RtlInitUnicodeString(&name, L"Mode");
             if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &mode)) && mode >= MODE_MOUSE && mode <= MODE_BOTH) {
                 ctx->Mode = mode;
             }
+            RtlInitUnicodeString(&name, L"Chip");
+            if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &chip)) && chip == CHIP_SECTS) {
+                ctx->Chip = CHIP_SECTS;
+            }
             WdfRegistryClose(key);
         }
+    }
+    ctx->Addr = (ctx->Chip == CHIP_SECTS) ? SEC_ADDR : ZT_ADDR;
+    if (ctx->Chip == CHIP_SECTS) {
+        ctx->ResX = SEC_MAX_COORD;
+        ctx->ResY = SEC_MAX_COORD;
     }
     SetValue(ctx, L"State", 0);              /* hardware mapped, not started */
     return STATUS_SUCCESS;

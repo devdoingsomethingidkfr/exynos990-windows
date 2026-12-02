@@ -21,16 +21,16 @@
 #>
 param(
     [string]$Source   = "D:\woa\WinPE",
-    [string]$EspImage = "D:\woa\Mu-r8s-DEBUG\esp-r8s.img.gz",
+    [string]$EspImage = "",     # default: the DEBUG build's ESP image, else a RELEASE one
     [string]$Scratch  = "D:\woa\scratch",
     [switch]$NoAcpi      # experiment: tracer hides the ACPI tables from Boot Manager
 )
 . "$PSScriptRoot\Common.ps1"
 
 $null = Assert-R8sInRecovery
-if (-not (Test-Path $EspImage) -and (Test-Path "D:\woa\Mu-r8s-RELEASE\esp-r8s.img.gz")) {
-    Write-Warning "No DEBUG ESP image at $EspImage; using the RELEASE one (no call trace)."
-    $EspImage = "D:\woa\Mu-r8s-RELEASE\esp-r8s.img.gz"
+if (-not $EspImage) {
+    $EspImage = Find-EspImage "DEBUG"
+    if ($EspImage -notmatch "-DEBUG\\") { Write-Warning "No DEBUG ESP image; using $EspImage (no call trace)." }
 }
 foreach ($p in $Source, $EspImage) { if (-not (Test-Path $p)) { throw "Not found: $p" } }
 if (-not (Test-Path "$Source\efi\boot\bootaa64.efi")) { throw "$Source has no efi\boot\bootaa64.efi." }

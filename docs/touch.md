@@ -1,5 +1,43 @@
 # Touch screen (r8stouch.sys)
 
+One driver for both touch controllers of the Exynos 990 S20 phones; the INF picks the chip
+from the ACPI ID (it writes `Device Parameters\Chip`):
+
+| Phones | ACPI ID | Controller | I2C | Status |
+|---|---|---|---|---|
+| S20 FE (r8s) | `RWOA0003` | Zinitix ZT7650 | `0x20` | works |
+| S20, S20+, S20 Ultra (x1s, x1slte, y2s, y2slte, z3s) | `RWOA0005` | Samsung LSI S6SY79A (`sec_ts`, "y79a") | `0x48` | untested |
+
+Both are on the same pins (HSI2C_15: `gpp5-6` SCL, `gpp5-7` SDA; attention `gpa1-0`), bit-banged.
+
+## Mode (all phones)
+
+`HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RWOA000x\0\Device Parameters\Mode` (DWORD),
+read when the device starts (restart after changing it):
+
+| Mode | Windows sees | Notes |
+|---|---|---|
+| 1 (default) | an absolute mouse: a finger moves the pointer, touching = left button | needed in WinPE, which has no touch input |
+| 2 | a 10-finger HID touch screen | full Windows: touch keyboard pops up in text boxes, gestures |
+| 3 | both | **don't**: each tap is delivered twice (mouse click + touch), so double-clicks everywhere |
+
+Out of mode 3 without a keyboard: Registry Editor (Start → Windows Tools) opens keys with a
+tap (the doubled tap is a double-click), and typing any digit other than 1–3 into `Mode`
+(e.g. `00`) falls back to mode 1 after a restart.
+
+## Samsung LSI S6SY79A (S20 / S20+ / S20 Ultra)
+
+From Samsung's `sec_ts` driver (`drivers/input/touchscreen/sec_ts/y79a`) and the board DTs:
+
+| | |
+|---|---|
+| Power | S2DOS05 LDO2 (`tsp_io`, 1.8 V) and LDO3 (`tsp_avdd`, 3.0 V), `regulator-boot-on`: left on by the bootloader, so no power control here |
+| Protocol | one-byte commands, a read = command, stop, read (the DT sets `stop-after-trans` for LSI ICs). `0x55` boot status (`0x20` = app mode; else `0x12` reset and wait), `0x22` device id, `0x10` sense on, `0x62` clear event stack |
+| Events | `0x60` reads one 16-byte event; byte 7 bits 4:0 = events still queued, read with `0x61`. Coordinate events have the ZT7650 layout, but touch ids start at 1; coordinates 0..4095 (`sec,max_coords`) |
+| Registry | `BootStatus`, `ChipCode` (device id bytes 0-2), `Revision`, plus the counters below |
+
+## Zinitix ZT7650 (S20 FE)
+
 The S20 FE's panel controller is a **Zinitix ZT7650** at I2C address `0x20`.
 `drivers/r8stouch` is a port of the r8sios XNU driver
 (`xnu/files/bsd/dev/redwood_zinitix.c`, working under iOS on this phone):

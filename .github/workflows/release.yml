@@ -9,7 +9,7 @@ on:
         description: "Release tag (a notes file docs/releases/<tag>.md must exist)"
         default: "v0.1.0"
       uefi_run:
-        description: "Run id of a successful 'Build r8s UEFI' run"
+        description: "Run id of a successful 'Build UEFI' run (every device's Mu-<device>-RELEASE artifact in it is published)"
         default: "46115433865"
       drivers_run:
         description: "Run id of a successful 'Build Windows drivers (ARM64)' run"
@@ -31,7 +31,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: Mu-r8s-RELEASE
+          pattern: Mu-*-RELEASE
           path: dl/uefi
           run-id: ${{ inputs.uefi_run }}
           github-token: ${{ github.token }}
@@ -47,8 +47,12 @@ jobs:
         run: |
           set -e
           mkdir rel
-          cp dl/uefi/Mu-r8s.img dl/uefi/Mu-r8s-odin.tar.md5 dl/uefi/esp-r8s.img.gz dl/uefi/SHA256SUMS rel/
-          (cd rel && sha256sum -c SHA256SUMS)
+          # One folder per device (old runs: a single Mu-r8s-RELEASE).
+          for d in dl/uefi/Mu-*-RELEASE; do
+            (cd "$d" && sha256sum -c SHA256SUMS)
+            cp "$d"/Mu-*.img "$d"/Mu-*-odin.tar.md5 "$d"/esp-*.img.gz rel/
+          done
+          (cd rel && sha256sum Mu-*.img Mu-*-odin.tar.md5 esp-*.img.gz > SHA256SUMS)
           (cd dl/drivers && zip -qr ../../rel/r8s-drivers-arm64.zip .)
           test -f "docs/releases/${{ inputs.tag }}.md"
           ls -l rel

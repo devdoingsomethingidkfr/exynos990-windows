@@ -12,7 +12,7 @@
     3. turns 'userdata' into 'esp' (EFI System, EspSizeMiB) and adds 'win'
        (Basic data, the rest of userdata's space) in the first free slot,
     4. recomputes the CRCs, writes both GPT copies and reads them back,
-    5. writes esp-r8s.img.gz (FAT32 + UEFI Shell self-test) to the ESP.
+    5. writes esp-<device>.img.gz (FAT32 + UEFI Shell self-test) to the ESP.
 
   Nothing outside userdata's sectors changes. -DryRun stops after step 3 and
   saves the new tables to D:\woa\scratch for inspection.
@@ -20,7 +20,7 @@
 #>
 param(
     [int]$EspSizeMiB = 1024,
-    [string]$EspImage = "D:\woa\out\esp-r8s.img.gz",
+    [string]$EspImage = "",     # default: this phone's esp-<device>.img.gz (Find-EspImage)
     [string]$BackupDir = "D:\woa\backups",
     [string]$Scratch = "D:\woa\scratch",
     [switch]$DryRun
@@ -107,9 +107,7 @@ $null = Assert-R8sInRecovery
 if (-not (Get-ChildItem -Path $BackupDir -Recurse -Filter "SHA256SUMS" -ErrorAction SilentlyContinue)) {
     throw "No backup found under $BackupDir. Run Backup-Phone.ps1 first."
 }
-if (-not (Test-Path $EspImage) -and (Test-Path "D:\woa\Mu-r8s-RELEASE\esp-r8s.img.gz")) {
-    $EspImage = "D:\woa\Mu-r8s-RELEASE\esp-r8s.img.gz"
-}
+if (-not $EspImage) { $EspImage = Find-EspImage }
 if (-not (Test-Path $EspImage)) { throw "ESP image not found: $EspImage (it comes with the GitHub Actions build)." }
 if ($EspSizeMiB -lt 1024) { throw "EspSizeMiB must be at least 1024 (the ESP image is 1 GiB)." }
 New-Item -ItemType Directory -Force -Path $Scratch | Out-Null

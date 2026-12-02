@@ -1,8 +1,23 @@
-# Installing Windows 11 on the Galaxy S20 FE (r8s)
+# Installing Windows 11 on an Exynos 990 Galaxy S20
 
 Windows 11 ARM64, booted from the phone's own UFS storage, through Project Silicium's
-UEFI. Tested on an **SM-G780F, bootloader G780FXXSOFYJ1 (bit 24)**, Windows 11 22H2
-(22621) ARM64.
+UEFI. Tested on a **Galaxy S20 FE, SM-G780F, bootloader G780FXXSOFYJ1 (bit 24)**, Windows
+11 22H2 (22621) ARM64.
+
+The same steps are meant for the other Exynos 990 S20 phones; only the UEFI file differs.
+**Those are untested** (see the table in the [README](../README.md#phones)):
+
+| Phone | Model | Use |
+|---|---|---|
+| Galaxy S20 FE | SM-G780F | `Mu-r8s.img` (tested) |
+| Galaxy S20 | SM-G980F | `Mu-x1slte.img` |
+| Galaxy S20 5G | SM-G981B | `Mu-x1s.img` |
+| Galaxy S20+ | SM-G985F | `Mu-y2slte.img` |
+| Galaxy S20+ 5G | SM-G986B | `Mu-y2s.img` |
+| Galaxy S20 Ultra 5G | SM-G988B | `Mu-z3s.img` |
+
+Below, `<codename>` is the one in your row; the examples use `r8s`. The scripts find out which
+phone is connected and refuse another phone's UEFI image.
 
 > **This wipes Android's `userdata`** (the space becomes `esp` + `win`). Back up first;
 > `Restore-Android.ps1` puts the phone back exactly as it was.
@@ -14,7 +29,7 @@ UEFI. Tested on an **SM-G780F, bootloader G780FXXSOFYJ1 (bit 24)**, Windows 11 2
 |---|---|
 | Boots from UFS, full Windows 11 desktop | yes |
 | Storage (UFS, read/write) | yes: `r8sufs.sys` (polled, one command at a time; fine, not fast) |
-| Touch screen | yes, as an absolute mouse (multi-touch mode is in the driver, untested in full Windows) |
+| Touch screen | yes, as an absolute mouse. `Device Parameters\Mode` = 2 makes it a real touch screen (touch keyboard pops up); **don't use 3**: every tap arrives twice, as a mouse click and a touch. See [touch.md](touch.md) |
 | Restart | yes, through the PMU (`r8slog.sys`); Samsung's firmware has no PSCI `SYSTEM_RESET` |
 | Shut down | restarts instead (power-off not done yet) |
 | CPU | **1 core of 8** (the others fail to start: next on the list) |
@@ -24,7 +39,7 @@ UEFI. Tested on an **SM-G780F, bootloader G780FXXSOFYJ1 (bit 24)**, Windows 11 2
 
 ## What you need
 
-- Unlocked bootloader and **TWRP** for r8s. Check the bootloader's binary revision in TWRP:
+- Unlocked bootloader and **TWRP** for your phone. Check the bootloader's binary revision in TWRP:
   `adb shell getprop ro.boot.bootloader`, 5th character from the end (`O` = 24).
 - A Windows PC with ~40 GB free on **D:**, PowerShell 5.1 (built in), run **as Administrator**
   where noted.
@@ -33,15 +48,15 @@ UEFI. Tested on an **SM-G780F, bootloader G780FXXSOFYJ1 (bit 24)**, Windows 11 2
 - A **Windows 11 ARM64 ISO, 23H2 or older** (22621 and 22631 work; 24H2 and newer don't boot on
   Exynos). From uupdump.net: Windows 11 22H2 or 23H2, arm64, "Download and convert to ISO".
   Put it anywhere under `D:\woa\iso`.
-- From this repo's **Releases**: `Mu-r8s.img` (or `Mu-r8s-odin.tar.md5`), `esp-r8s.img.gz`,
-  and `r8s-drivers-arm64.zip`.
+- From this repo's **Releases**: `Mu-<codename>.img` (or `Mu-<codename>-odin.tar.md5`),
+  `esp-<codename>.img.gz`, and `r8s-drivers-arm64.zip` (one driver set for every phone).
 
 ## PC folders
 
 | Folder | What |
 |---|---|
 | `D:\woa\r8s-woa` | this repo |
-| `D:\woa\Mu-r8s-RELEASE` | `Mu-r8s.img`, `Mu-r8s-odin.tar.md5`, `esp-r8s.img.gz` |
+| `D:\woa\Mu-<codename>-RELEASE` | `Mu-<codename>.img`, `Mu-<codename>-odin.tar.md5`, `esp-<codename>.img.gz` (the scripts look here for the ESP image) |
 | `D:\woa\drivers` | the drivers zip, unpacked (`r8slog\`, `r8stouch\`, `r8sufs\`, ...) |
 | `D:\woa\iso` | the Windows ISO |
 | `D:\woa\backups` | phone backups |
@@ -69,7 +84,8 @@ From TWRP:
 ```powershell
 .\Flash-Uefi.ps1 -Image D:\woa\Mu-r8s-RELEASE\Mu-r8s.img
 ```
-or put `Mu-r8s-odin.tar.md5` in Odin's **AP** slot. Only BOOT is written; your boot.img is
+(another phone: `D:\woa\Mu-<codename>-RELEASE\Mu-<codename>.img`), or put
+`Mu-<codename>-odin.tar.md5` in Odin's **AP** slot. Only BOOT is written; your boot.img is
 in the backup.
 
 ## 3. Erase `uh` (phone in TWRP)

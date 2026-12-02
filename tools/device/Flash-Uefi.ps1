@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Flash Mu-r8s.img (Silicium UEFI) to the BOOT partition from TWRP.
+  Flash Mu-<device>.img (Silicium UEFI) to the BOOT partition from TWRP.
 
 .DESCRIPTION
   Checks the image is an Android boot image, pushes it, writes it to
@@ -9,12 +9,18 @@
 #>
 param(
     [Parameter(Mandatory)][string]$Image,
-    [switch]$Reboot
+    [switch]$Reboot,
+    [switch]$Force      # flash even if the file name says it is for another phone
 )
 . "$PSScriptRoot\Common.ps1"
 
 $null = Assert-R8sInRecovery
 if (-not (Test-Path $Image)) { throw "Image not found: $Image" }
+# Every build is named Mu-<codename>.img. Another phone's build shows a wrong-sized picture and
+# announces the wrong touch controller, so refuse it unless asked.
+if ((Split-Path $Image -Leaf) -match '^Mu-([a-z0-9]+)\.img$' -and $Matches[1] -ne $script:Device -and -not $Force) {
+    throw "$Image is the UEFI for '$($Matches[1])', but this phone is '$script:Device'. Use Mu-$script:Device.img (or -Force)."
+}
 
 $magic = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($Image)[0..7])
 if ($magic -ne "ANDROID!") { throw "$Image is not an Android boot image (magic '$magic')." }

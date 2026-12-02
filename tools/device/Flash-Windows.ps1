@@ -21,7 +21,7 @@
 #>
 param(
     [string]$In       = "D:\woa\out\windows",
-    [string]$EspImage = "D:\woa\Mu-r8s-RELEASE\esp-r8s.img.gz",
+    [string]$EspImage = "",     # default: Find-EspImage
     [string]$Scratch  = "D:\woa\scratch",
     [switch]$Direct,
     [switch]$NoVerify
@@ -31,11 +31,13 @@ param(
 
 $manifest = Get-Content (Join-Path $In "manifest.json") -Raw | ConvertFrom-Json
 $sparse = Join-Path $In $manifest.SparseFile
-foreach ($p in $sparse, (Join-Path $In "esp\EFI\Microsoft\Boot\BCD"), $EspImage) {
+foreach ($p in $sparse, (Join-Path $In "esp\EFI\Microsoft\Boot\BCD")) {
     if (-not (Test-Path $p)) { throw "Not found: $p" }
 }
 
 $bl = Assert-R8sInRecovery
+if (-not $EspImage) { $EspImage = Find-EspImage }
+if (-not (Test-Path $EspImage)) { throw "Not found: $EspImage" }
 $win = Get-PartitionNode "win"
 $null = Get-PartitionNode "esp"
 $winBytes = [int64](Invoke-PhoneShell "blockdev --getsize64 $win")
