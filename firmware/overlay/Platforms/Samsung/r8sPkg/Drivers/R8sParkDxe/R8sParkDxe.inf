@@ -1,0 +1,47 @@
+## @file
+#  r8s-woa: starts the secondary cores from UEFI, parks them in a polling stub and
+#  hands them to Windows through the ACPI Multiprocessor Parking Protocol (MADT
+#  GICC ParkingProtocolVersion / ParkedAddress). See R8sParkDxe.c.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = R8sParkDxe
+  FILE_GUID                      = 9C1D7E42-5B83-4F06-A2D9-3E8B61C0F57A
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = R8sParkDxeInitialize
+
+[Sources]
+  R8sParkDxe.c
+
+[Sources.AARCH64]
+  AArch64/R8sParkStub.S
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  UefiLib
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  PrintLib
+  ArmLib
+  ArmSmcLib
+  TimerLib
+  CacheMaintenanceLib
+
+[Guids]
+  gEfiAcpi20TableGuid
+  gEfiEventReadyToBootGuid
+
+[Depex]
+  TRUE

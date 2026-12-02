@@ -52,6 +52,8 @@
   INF SamsungPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.inf
   # r8s-woa: DWC3 left in host (xHCI) mode for Windows at ExitBootServices
   INF r8sPkg/Drivers/UsbHostDxe/UsbHostDxe.inf
+  # r8s-woa: secondary cores for Windows via the ACPI parking protocol
+  INF r8sPkg/Drivers/R8sParkDxe/R8sParkDxe.inf
 
   INF SamsungPkg/Drivers/RngDxe/RngDxe.inf
 

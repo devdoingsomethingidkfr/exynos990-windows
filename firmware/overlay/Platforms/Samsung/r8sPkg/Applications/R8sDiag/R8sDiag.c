@@ -1028,6 +1028,41 @@ TestAcpi (
   }
 }
 
+//
+// What R8sParkDxe did with the secondary cores at ReadyToBoot (volatile variable R8sPark).
+//
+STATIC
+VOID
+ShowParkLog (
+  VOID
+  )
+{
+  STATIC EFI_GUID  ParkGuid = { 0x6F2B8E57, 0x3C41, 0x4D9A, { 0xB1, 0xE0, 0x7A, 0x5C, 0x93, 0xD2, 0xF4, 0xA8 } };
+  CHAR8            Buf[2049];
+  UINTN            Size = sizeof (Buf) - 1;
+
+  if (EFI_ERROR (gRT->GetVariable (L"R8sPark", &ParkGuid, NULL, &Size, Buf))) {
+    LogPrint (L"CPU parking: no report (R8sParkDxe did not run before this app)\n");
+    return;
+  }
+
+  Buf[Size] = 0;
+  LogPrint (L"CPU parking (R8sParkDxe):\n");
+  for (CHAR8 *Line = Buf; *Line != 0;) {     // LogPrint takes up to 255 characters at a time
+    CHAR8  *End = Line;
+
+    while (*End != 0 && *End != '\n' && End - Line < 200) {
+      End++;
+    }
+
+    CHAR8  Save = *End;
+    *End = 0;
+    LogPrint (L"    %a\n", Line);
+    *End = Save;
+    Line = (Save == '\n') ? End + 1 : End;
+  }
+}
+
 EFI_STATUS
 EFIAPI
 R8sDiagMain (
@@ -1039,6 +1074,7 @@ R8sDiagMain (
 
   LogOpen (ImageHandle);
   LogPrint (L"\n=== r8s-woa firmware self-test ===\n");
+  ShowParkLog ();
   SaveWindowsLog ();
 
   //
