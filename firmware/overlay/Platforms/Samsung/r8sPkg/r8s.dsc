@@ -63,6 +63,9 @@
   # Memory Libraries
   #
   MemoryMapLib|r8sPkg/Library/MemoryMapLib/MemoryMapLib.inf
+  # r8s-woa: Mu's Samsung RamManagerLib plus a hole for EL2 early memory at the top of DRAM
+  # (generated at build time by firmware/tools/gen-device.py)
+  RamManagerLib|r8sPkg/Library/RamManagerLib/RamManagerLib.inf
 
   #
   # Input Libraries

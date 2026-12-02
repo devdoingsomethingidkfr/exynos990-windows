@@ -1,4 +1,4 @@
-name: Build r8s UEFI
+name: Build UEFI
 
 on:
   push:
@@ -10,6 +10,9 @@ on:
       - "firmware/**"
   workflow_dispatch:
     inputs:
+      device:
+        description: "Device (firmware/devices.toml), or 'all'"
+        default: "all"
       mu_ref:
         description: "Mu-Silicium branch, tag or commit"
         default: "main"
@@ -20,9 +23,34 @@ on:
         default: RELEASE
 
 jobs:
+  devices:
+    runs-on: ubuntu-24.04
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        run: |
+          want="${{ github.event.inputs.device || 'all' }}"
+          python3 - "$want" >> "$GITHUB_OUTPUT" <<'EOF'
+          import json, sys, tomllib
+          devs = list(tomllib.load(open("firmware/devices.toml", "rb")))
+          want = sys.argv[1]
+          if want != "all":
+              if want not in devs:
+                  sys.exit(f"unknown device {want}; known: {devs}")
+              devs = [want]
+          print("list=" + json.dumps(devs))
+          EOF
+
   build:
+    needs: devices
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ${{ fromJSON(needs.devices.outputs.list) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -40,14 +68,14 @@ jobs:
           MU_REF: ${{ github.event.inputs.mu_ref || 'main' }}
         run: |
           chmod +x firmware/tools/build.sh
-          ./firmware/tools/build.sh -t "${{ github.event.inputs.target || 'RELEASE' }}"
+          ./firmware/tools/build.sh -d "${{ matrix.device }}" -t "${{ github.event.inputs.target || 'RELEASE' }}"
 
       - name: Upload UEFI image
         uses: actions/upload-artifact@v4
         with:
-          name: Mu-r8s-${{ github.event.inputs.target || 'RELEASE' }}
+          name: Mu-${{ matrix.device }}-${{ github.event.inputs.target || 'RELEASE' }}
           path: |
-            out/Mu-r8s.img
-            out/Mu-r8s-odin.tar.md5
-            out/esp-r8s.img.gz
+            out/Mu-${{ matrix.device }}.img
+            out/Mu-${{ matrix.device }}-odin.tar.md5
+            out/esp-${{ matrix.device }}.img.gz
             out/SHA256SUMS

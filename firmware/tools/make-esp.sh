@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build out/esp-r8s.img.gz: a 1 GiB FAT32 image (4096-byte sectors, like the
+# Build out/$ESP_NAME.img.gz (default esp-r8s): a 1 GiB FAT32 image (4096-byte sectors, like the
 # S20 FE's UFS) holding the EDK2 UEFI Shell as \EFI\Boot\bootaa64.efi and a
 # startup.nsh that tests storage on its own.
 #
@@ -50,7 +50,8 @@ EOF
 
 echo "r8s-woa ESP test image: UFS + GPT + FAT32 read OK" > "$TMP/r8s-woa-esp.txt"
 
-IMG="$TMP/esp-r8s.img"
+ESP_NAME="${ESP_NAME:-esp-r8s}"
+IMG="$TMP/$ESP_NAME.img"
 truncate -s 1024M "$IMG"
 mkfs.fat -F 32 -S 4096 -n ESP "$IMG" >/dev/null
 export MTOOLS_SKIP_CHECK=1
@@ -68,5 +69,5 @@ if [[ -f "$TRACE_EFI" ]]; then
 fi
 mdir  -i "$IMG" -/ ::/
 
-gzip -9 -c "$IMG" > "$OUT/esp-r8s.img.gz"
-ls -l "$OUT/esp-r8s.img.gz"
+gzip -9 -c "$IMG" > "$OUT/$ESP_NAME.img.gz"
+ls -l "$OUT/$ESP_NAME.img.gz"

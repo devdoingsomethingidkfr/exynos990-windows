@@ -1,0 +1,55 @@
+# Exynos 990 phones this project builds UEFI for.
+#
+# r8s is the reference port (tested on hardware). The others are generated from
+# it by firmware/tools/gen-device.py at build time and are UNTESTED: same SoC,
+# same USB-C/charger chip (MAX77705 on HSI2C 7), same keys, same UFS and microSD,
+# but a different panel size and touch controller.
+#
+#   name, model     SMBIOS strings (shown in Windows' System Information)
+#   framebuffer     what the bootloader leaves on the panel ([width, height], 32 bpp)
+#   touch           "zinitix" (ZT7650 @ 0x20, ACPI\RWOA0003) or
+#                   "sec_ts"  (Samsung LSI S6SY79A @ 0x48, ACPI\RWOA0005);
+#                   both on the HSI2C_15 pins gpp5-6/7, attention gpa1-0
+#   tested          true once someone has booted Windows on it
+
+[r8s]
+name = "Galaxy S20 FE"
+model = "SM-G780F"
+framebuffer = [1080, 2400]
+touch = "zinitix"
+tested = true
+
+[x1slte]
+name = "Galaxy S20"
+model = "SM-G980F"
+framebuffer = [1440, 3200]
+touch = "sec_ts"
+tested = false
+
+[x1s]
+name = "Galaxy S20 5G"
+model = "SM-G981B"
+framebuffer = [1440, 3200]
+touch = "sec_ts"
+tested = false
+
+[y2slte]
+name = "Galaxy S20+"
+model = "SM-G985F"
+framebuffer = [1440, 3200]
+touch = "sec_ts"
+tested = false
+
+[y2s]
+name = "Galaxy S20+ 5G"
+model = "SM-G986B"
+framebuffer = [1440, 3200]
+touch = "sec_ts"
+tested = false
+
+[z3s]
+name = "Galaxy S20 Ultra 5G"
+model = "SM-G988B"
+framebuffer = [1440, 3200]
+touch = "sec_ts"
+tested = false

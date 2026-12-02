@@ -10,7 +10,7 @@
 // boots to the Silicium menu on a bit-24 S20 FE:
 //   System RAM 0x80000000-0xBAAFFFFF, 0xC1200000-0xDFFFFFFF,
 //              0xE1900000-0xFFFFFFFF, 0x880000000-0x9FFFFFFFF
-//   reserved-memory/el2_earlymem: reg = <0x9 0xfec00000 0x1400000>
+//   reserved-memory/el2_earlymem: reg = <0x9 0xfec00000 0x1400000> (top of DRAM)
 //
 
 STATIC
@@ -28,7 +28,8 @@ gMemoryDescriptor[] = {
   // Panel 1080x2400 (EA8079/S6E3FC3), 4 bytes a pixel = 0x9E3400, rounded up to a page.
   {"Display Reserved",   0xF1000000, 0x009E4000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH},
   {"RAM Partition",      0xF19E4000, 0x00001000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK}, // TEMP: Needed for MMU to Pass.
-  {"EL2 Early Memory",   0x9FEC00000,0x01400000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK}, // live DT el2_earlymem
+  // EL2 early memory (live DT el2_earlymem, 0x9FEC00000 +20 MiB on an 8 GB r8s) sits at the top of
+  // DRAM, which depends on the RAM size: RamManagerLib (made by gen-device.py) keeps the top 64 MiB out.
   // r8s-woa: Windows -> firmware log handoff (r8slog.sys writes, R8sDiag saves it to the ESP after
   // a reboot). Inside Samsung's debug-snapshot log_platform region, which the bootloader keeps across
   // warm resets.
