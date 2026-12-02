@@ -116,6 +116,41 @@ if ($gptFixes.Count -gt 0) {
 }
 Write-Host "Partition table matches the backup."
 
+# Like Send-AdbStream, but decompresses a .gz on the PC and sends the plain bytes.
+function Send-AdbGunzipStream([string]$ShellCmd, [string]$GzFile, [string]$Label) {
+    $p = Start-AdbProcess "exec-in" $ShellCmd -Stdin
+    $err = $p.StandardError.ReadToEndAsync()
+    $out = $p.StandardOutput.ReadToEndAsync()
+    $fs = [System.IO.File]::OpenRead($GzFile)
+    $gz = New-Object System.IO.Compression.GZipStream($fs, [System.IO.Compression.CompressionMode]::Decompress)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    [int64]$sent = 0
+    try {
+        $dst = $p.StandardInput.BaseStream
+        $buf = New-Object byte[] (4MB)
+        $tick = [Diagnostics.Stopwatch]::StartNew()
+        while (($n = $gz.Read($buf, 0, $buf.Length)) -gt 0) {
+            $dst.Write($buf, 0, $n)
+            $sent += $n
+            if ($tick.ElapsedMilliseconds -gt 1000) {
+                $pct = [int](100 * $fs.Position / [math]::Max($fs.Length, 1))
+                $mbs = $sent / 1MB / [math]::Max($sw.Elapsed.TotalSeconds, 1)
+                Write-Progress -Activity $Label -PercentComplete $pct -Status ("{0} written, {1:N0} MB/s" -f (Format-Size $sent), $mbs)
+                $tick.Restart()
+            }
+        }
+        $dst.Flush()
+        $dst.Close()           # EOF for the phone side
+    } finally {
+        $gz.Dispose(); $fs.Dispose()
+        Write-Progress -Activity $Label -Completed
+    }
+    $p.WaitForExit()
+    $e = $err.Result.Trim()
+    if ($p.ExitCode -ne 0) { throw "adb exec-in failed (exit $($p.ExitCode)): $e $($out.Result)" }
+    return $sw.Elapsed
+}
+
 # ---- pass 2: images --------------------------------------------------------
 $inBackup = @($manifest.Partitions)
 if ($Partitions) {
@@ -164,11 +199,9 @@ foreach ($p in $todo) {
             if ($d[2] -ne $p.Digest) { throw "$($p.Name): read-back digest $($d[2]) doesn't match the backup $($p.Digest). Run the restore again." }
         }
     } else {
-        $t = Send-AdbStream "gzip -dc | dd of=$node bs=4194304 2>/tmp/r8s_dd; sync" (Join-Path $BackupDir $p.File) "Restoring $($p.Name)"
-        $ddLog = Invoke-PhoneShell "cat /tmp/r8s_dd; rm -f /tmp/r8s_dd"
-        if ($ddLog -match '(\d+) bytes' -and [int64]$Matches[1] -ne [int64]$p.Size) {
-            throw "$($p.Name): wrote $($Matches[1]) of $($p.Size) bytes. dd said: $ddLog"
-        }
+        # Decompress on the PC and send plain data: TWRP's toybox gzip produced nothing when
+        # fed from adb exec-in (0 bytes reached dd), while "cat >" from exec-in is fine.
+        $t = Send-AdbGunzipStream "cat > $node; sync" (Join-Path $BackupDir $p.File) "Restoring $($p.Name)"
         if (-not $NoVerify) {
             Write-Host "    checking..."
             $sha = ((Invoke-PhoneShell "sha256sum $node") -split "\s+")[0]

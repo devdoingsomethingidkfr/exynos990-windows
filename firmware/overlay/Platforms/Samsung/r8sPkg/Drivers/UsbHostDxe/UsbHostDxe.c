@@ -25,8 +25,19 @@
 // S5E9830 USB DRD PHY controller (same values as PlatformUsbfnLib's private header).
 #define USBDRD_PHY_CTRL_BASE  0x10C00000
 #define USBCON_UTMI           0x50
+#define UTMI_FORCE_VBUSVALID  BIT5
+#define UTMI_FORCE_BVALID     BIT4
 #define UTMI_DP_PULLDOWN      BIT3
 #define UTMI_DM_PULLDOWN      BIT2
+#define USBCON_HSP            0x54
+#define HSP_VBUSVLDEXTSEL     BIT13
+#define HSP_VBUSVLDEXT        BIT12
+
+// DWC3 GUCTL bits Samsung's kernel sets for this controller (drivers/usb/dwc3/core.c,
+// DT "enable_sprs_transfer = <1>"): host IN auto-retry, and sparse control transfers
+// (one control-transfer transaction per (micro)frame; fixes "device descriptor read" failures).
+#define DWC3_GUCTL_HSTINAUTORETRY  BIT14
+#define DWC3_GUCTL_SPRSCTRLTRANSEN BIT17
 
 // MAX77705 (charger / USB-C) on HSI2C bus 7 (0x105C0000), charger page at 0x69.
 // Registers from Linux include/linux/mfd/max77705-private.h (CHG base 0xB0).
@@ -164,6 +175,13 @@ UsbHostOnExitBootServices (
   // device's pull-up is never seen and nothing gets detected.
   MmioOr32 (USBDRD_PHY_CTRL_BASE + USBCON_UTMI, UTMI_DP_PULLDOWN | UTMI_DM_PULLDOWN);
 
+  // PlatformUsbfnLib also forces "VBUS valid / B-session valid" and sets
+  // HSP VBUSVLDEXT(SEL), which is what turns the device-side D+ pull-up on.
+  // Samsung's host-mode PHY setup (phy_exynos_usb_v3p1_config_host_mode)
+  // clears all four; with them left set the port behaves half like a device.
+  MmioAnd32 (USBDRD_PHY_CTRL_BASE + USBCON_UTMI, ~(UINT32)(UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID));
+  MmioAnd32 (USBDRD_PHY_CTRL_BASE + USBCON_HSP, ~(UINT32)(HSP_VBUSVLDEXTSEL | HSP_VBUSVLDEXT));
+
   // Not a DWC3? Leave it alone.
   Reg = MmioRead32 (Base + DWC3_GSNPSID);
   if (((Reg & DWC3_GSNPSID_MASK) != DWC3_GSNPSID_USB3) && ((Reg & DWC3_GSNPSID_MASK) != DWC3_GSNPSID_USB31)) {
@@ -212,6 +230,10 @@ UsbHostOnExitBootServices (
   Reg |= DWC3_GCTL_PRTCAPDIR (DWC3_GCTL_PRTCAP_HOST);
   MmioWrite32 (Base + DWC3_GCTL, Reg);
   gBS->Stall (100);
+
+  // After the core soft reset: Windows' usbxhci never touches the DWC3
+  // global registers, so set what Samsung's dwc3_core_init sets here.
+  MmioOr32 (Base + DWC3_GUCTL, DWC3_GUCTL_HSTINAUTORETRY | DWC3_GUCTL_SPRSCTRLTRANSEN);
 }
 
 EFI_STATUS
