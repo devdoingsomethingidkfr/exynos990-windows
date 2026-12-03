@@ -45,7 +45,7 @@ try {
         Remove-Item $local
         Write-Host "r8s-cores.cfg: '$text'" -ForegroundColor Green
     }
-    $log = Invoke-PhoneShell "cat /tmp/esp/r8s-park.txt 2>/dev/null"
+    $log = Invoke-PhoneShell "cat /tmp/esp/r8s-park.txt 2>/dev/null; true"
     if ($log) { Write-Host "`nLast boot's core report (r8s-park.txt):"; Write-Host $log }
 } finally {
     Invoke-PhoneShell "sync; umount /tmp/esp" | Out-Null
