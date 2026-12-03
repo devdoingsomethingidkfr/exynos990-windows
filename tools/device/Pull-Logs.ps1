@@ -7,6 +7,7 @@
   r8s-diag.txt  - firmware self-test (R8sDiag.efi)
   r8s-trace.txt - every firmware call Windows Boot Manager made (R8sTrace.efi),
                   written line by line, so it shows the last call before a hang.
+  r8s-probe.txt - the Wi-Fi hardware probe (R8sProbe.efi, see Probe-Wifi.ps1)
   r8s-winlog.txt - what WinPE logged (devices, drivers, USB), handed to the
                   firmware through RAM across a reboot and saved by R8sDiag.
                   Pulling it also clears the "new Windows log" flag, so the
@@ -22,7 +23,7 @@ New-Item -ItemType Directory -Force -Path $dest | Out-Null
 
 Invoke-PhoneShell "mkdir -p /tmp/esp; umount /tmp/esp 2>/dev/null; mount -t vfat /dev/block/by-name/esp /tmp/esp" | Out-Null
 try {
-    foreach ($f in "r8s-diag.txt", "r8s-trace.txt", "r8s-winlog.txt") {
+    foreach ($f in "r8s-diag.txt", "r8s-trace.txt", "r8s-winlog.txt", "r8s-probe.txt") {
         $exists = Invoke-PhoneShell "[ -f /tmp/esp/$f ] && echo yes || echo no"
         if ($exists -ne "yes") { Write-Host "($f not found on the ESP)"; continue }
         Invoke-Adb pull "/tmp/esp/$f" (Join-Path $dest $f) | Out-Null

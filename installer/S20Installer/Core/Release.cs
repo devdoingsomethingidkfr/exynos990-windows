@@ -45,6 +45,8 @@ public static class Release
         await Net.DownloadAsync(Url(uefiName), uefi, log, progress, ct, Sum(uefiName) ?? throw Missing(uefiName));
         await Net.DownloadAsync(Url(espName), esp, log, progress, ct, Sum(espName) ?? throw Missing(espName));
         await Net.DownloadAsync(Url(drvName), drvZip, log, progress, ct, Sum(drvName));
+        if (Sum("R8sProbe.efi") != null)          // the Wi-Fi probe (newer releases)
+            await Net.DownloadAsync(Url("R8sProbe.efi"), Path.Combine(dir, "R8sProbe.efi"), log, null, ct, Sum("R8sProbe.efi"));
 
         var drivers = Path.Combine(workRoot, "drivers");
         if (Directory.Exists(drivers)) Directory.Delete(drivers, true);

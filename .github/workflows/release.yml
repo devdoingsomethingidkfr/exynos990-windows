@@ -63,8 +63,9 @@ jobs:
           for d in dl/uefi/Mu-*-RELEASE; do
             (cd "$d" && sha256sum -c SHA256SUMS)
             cp "$d"/Mu-*.img "$d"/Mu-*-odin.tar.md5 "$d"/esp-*.img.gz rel/
+            [ -f "$d/R8sProbe.efi" ] && cp "$d/R8sProbe.efi" rel/R8sProbe.efi
           done
-          (cd rel && sha256sum Mu-*.img Mu-*-odin.tar.md5 esp-*.img.gz > SHA256SUMS)
+          (cd rel && sha256sum Mu-*.img Mu-*-odin.tar.md5 esp-*.img.gz $(ls R8sProbe.efi 2>/dev/null) > SHA256SUMS)
           (cd dl/drivers && zip -qr ../../rel/r8s-drivers-arm64.zip .)
           # SHA256SUMS lists the drivers zip too (the installer app checks every download).
           (cd rel && sha256sum r8s-drivers-arm64.zip >> SHA256SUMS)

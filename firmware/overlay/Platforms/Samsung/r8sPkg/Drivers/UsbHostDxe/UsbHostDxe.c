@@ -60,6 +60,8 @@
 #define MAX77705_OPCODE_WRITE_END 0x41
 #define MAX77705_OPCODE_READ      0x51
 #define MAX77705_OP_CTRL1_W       0x06    // MUIC switch control
+#define MAX77705_CC_STATUS0       0x0A    // [2:0] CCStat: 0 none, 1 we sink, 2 we source (OTG device)
+#define MAX77705_CCSTAT_SOURCE    2
 #define MAX77705_MUIC_COM_USB     0x09    // D+/D- to the USB PHY
 
 STATIC EFI_EVENT  mExitBootServicesEvent;
@@ -100,6 +102,18 @@ UsbHostEnableVbus (
     return;
   }
 
+  //
+  // Only boost when an OTG device is attached (the CC lines say we are the source).
+  // With nothing plugged in the boost used to stay on into Windows, and a charger
+  // plugged in later then met our own 5 V. Windows' r8sbatt.sys follows later
+  // attaches (and switches the boost and the MUIC itself).
+  //
+  if (EFI_ERROR (I2c->Read (MAX77705_I2C_BUS, MAX77705_USBC_ADDR, MAX77705_CC_STATUS0, &Val)) ||
+      ((Val & 7) != MAX77705_CCSTAT_SOURCE))
+  {
+    return;
+  }
+
   if (EFI_ERROR (I2c->Read (MAX77705_I2C_BUS, MAX77705_CHG_ADDR, MAX77705_CHG_CNFG_06, &Val))) {
     return;
   }
@@ -111,7 +125,7 @@ UsbHostEnableVbus (
   }
 
   if (!EFI_ERROR (I2c->Read (MAX77705_I2C_BUS, MAX77705_CHG_ADDR, MAX77705_CHG_CNFG_00, &Val))) {
-    I2c->Write (MAX77705_I2C_BUS, MAX77705_CHG_ADDR, MAX77705_CHG_CNFG_00, (UINT8)((Val & ~0x0F) | MAX77705_MODE_OTG));
+    I2c->Write (MAX77705_I2C_BUS, MAX77705_CHG_ADDR, MAX77705_CHG_CNFG_00, (UINT8)(Val | MAX77705_MODE_OTG));   // 4 -> E, 5 -> F, as Samsung's charger driver
   }
 
   //

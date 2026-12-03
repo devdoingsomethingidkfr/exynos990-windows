@@ -1,0 +1,91 @@
+<#
+.SYNOPSIS
+  Arm the Wi-Fi hardware probe (R8sProbe.efi) for the next boot. Phone in TWRP.
+
+.DESCRIPTION
+  Puts R8sProbe.efi on the phone's esp (if it isn't there yet) and writes \r8s-probe.cfg
+  with the mode; the next time the phone starts the UEFI Shell from the esp, startup.nsh
+  runs the probe before Windows. The probe deletes the cfg first, so it runs once.
+
+    -Mode acpm   (default) read only: the ACPM co-processor's IPC channels and the Wi-Fi
+                 supply's PMIC registers, read through ACPM. Nothing is switched on.
+    -Mode wifi   also switches the Wi-Fi chip's 0.95 V supply on (through ACPM), raises
+                 WLAN_EN, brings up PCIe channel 0 and reads the chip's PCI IDs.
+
+  Then: reboot (this script does it with -Reboot), let the phone go on into Windows (or
+  hang: hold Volume Down + Power), boot TWRP again and run .\Pull-Logs.ps1: the result is
+  r8s-probe.txt.
+
+  The esp must have a startup.nsh that runs the probe (Flash-Windows.ps1 writes one since
+  this was added; this script adds the lines to an older one).
+#>
+param(
+    [ValidateSet("acpm", "wifi")][string]$Mode = "acpm",
+    [string]$Probe = "",
+    [switch]$Reboot
+)
+. "$PSScriptRoot\Common.ps1"
+
+$null = Assert-R8sInRecovery
+$null = Get-PartitionNode "esp"
+
+if (-not $Probe) {
+    $dev = $script:Device
+    foreach ($c in "$script:DefaultDataDir\Mu-$dev-RELEASE\R8sProbe.efi", "$script:DefaultDataDir\out\R8sProbe.efi") {
+        if (Test-Path $c) { $Probe = $c; break }
+    }
+}
+
+$hook = @'
+for %m in fs0 fs1 fs2 fs3 fs4
+  if exist %m:\r8s-probe.cfg then
+    if exist %m:\EFI\r8s\R8sProbe.efi then
+      echo "Wi-Fi probe (saved to %m:\r8s-probe.txt) ..."
+      %m:\EFI\r8s\R8sProbe.efi
+    endif
+  endif
+endfor
+'@
+
+Invoke-PhoneShell "mkdir -p /tmp/esp; umount /tmp/esp 2>/dev/null; mount -t vfat /dev/block/by-name/esp /tmp/esp" | Out-Null
+try {
+    $has = Invoke-PhoneShell "[ -f /tmp/esp/EFI/r8s/R8sProbe.efi ] && echo yes || echo no"
+    if ($Probe) {
+        Write-Host "Copying $Probe to the esp"
+        Invoke-PhoneShell "mkdir -p /tmp/esp/EFI/r8s" | Out-Null
+        Invoke-Adb push $Probe /tmp/esp/EFI/r8s/R8sProbe.efi | Out-Null
+    } elseif ($has -ne "yes") {
+        throw "R8sProbe.efi is neither on the esp nor in $script:DefaultDataDir\Mu-$($script:Device)-RELEASE. It comes with the UEFI build (v0.3.0 and later); pass -Probe."
+    }
+
+    $nshLocal = Join-Path $env:TEMP "r8s-startup.nsh"
+    $r = Invoke-AdbRaw @("pull", "/tmp/esp/startup.nsh", $nshLocal)
+    if ($r.Code -ne 0) { throw "The esp has no startup.nsh (Flash-Windows.ps1 writes it)." }
+    $nsh = [IO.File]::ReadAllText($nshLocal)
+    if ($nsh -notmatch "R8sProbe") {
+        Write-Host "Adding the probe to startup.nsh"
+        $lines = $nsh -split "`r?`n"
+        $at = [Array]::IndexOf($lines, ($lines | Where-Object { $_ -match '^echo "=== ' } | Select-Object -First 1))
+        if ($at -lt 0) { $at = 0 }
+        $new = @($lines[0..$at]) + ($hook -split "`r?`n") + @($lines[($at + 1)..($lines.Count - 1)])
+        [IO.File]::WriteAllText($nshLocal, (($new -join "`r`n").TrimEnd() + "`r`n"), [Text.Encoding]::ASCII)
+        Invoke-Adb push $nshLocal /tmp/esp/startup.nsh | Out-Null
+    }
+    Remove-Item $nshLocal -ErrorAction SilentlyContinue
+
+    $cfgLocal = Join-Path $env:TEMP "r8s-probe.cfg"
+    [IO.File]::WriteAllText($cfgLocal, $Mode, [Text.Encoding]::ASCII)
+    Invoke-Adb push $cfgLocal /tmp/esp/r8s-probe.cfg | Out-Null
+    Remove-Item $cfgLocal
+    Invoke-PhoneShell "rm -f /tmp/esp/r8s-probe.txt" | Out-Null
+    Write-Host (Invoke-PhoneShell "ls -l /tmp/esp/r8s-probe.cfg /tmp/esp/EFI/r8s/ 2>&1")
+} finally {
+    Invoke-PhoneShell "sync; umount /tmp/esp" | Out-Null
+}
+
+Write-Host "`nProbe armed (mode $Mode). It runs on the next start of the phone's UEFI Shell, before Windows." -ForegroundColor Green
+if ($Mode -eq "wifi") {
+    Write-Host "If the phone hangs at the probe: hold Volume Down + Power to restart; the probe won't run twice."
+}
+Write-Host "Afterwards: boot TWRP, run .\Pull-Logs.ps1 and look at r8s-probe.txt."
+if ($Reboot) { Invoke-Adb reboot | Out-Null }

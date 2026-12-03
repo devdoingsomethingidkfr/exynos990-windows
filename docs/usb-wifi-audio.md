@@ -77,13 +77,27 @@ is untouched because the r8s DT has no `snps,quirk-frame-length-adjustment`.
 3. If it works: try a USB-C Ethernet adapter (NCM or a Realtek/ASIX with an ARM64
    driver) and USB-C headphones.
 
+### Hot-plug (done, untested)
+
+UEFI used to switch the 5 V boost on whenever no charger was plugged in, and it stayed
+on in Windows: an OTG adapter plugged in later got power but its D+/D- switch was open
+(the MUIC opens it on every attach), and a charger plugged in later met our own 5 V.
+Now:
+
+- UsbHostDxe only boosts when the CC lines say an OTG device is attached (CC_STATUS0
+  CCStat = 2, "we are the source").
+- `r8sbatt.sys` (the MAX77705 driver) polls CCStat every 500 ms in Windows: an OTG
+  device gets the boost (charger mode | 0x0A, as Samsung's charger driver) and the
+  `COM_USB` mailbox command; a charger/PC or nothing gets buck + charging. It records
+  the USB controller's registers (PHY UTMI/HSP, DWC3 GCTL/GUCTL/GUSB2PHYCFG, xHCI
+  PORTSC) in its `Device Parameters` on every OTG attach, for the test below.
+
+Still host-only: plugging the phone into a PC doesn't switch it to device mode.
+
 ### Later
 
-- **Hot-plug / role switch.** Today the role is fixed at boot (host if VBUS is absent,
-  untouched if a PC is attached). A proper solution is a small KMDF driver for the
-  MAX77705 CC interrupt that re-sends `COM_USB` on attach and switches between host
-  (xHCI) and device (Windows' Synopsys UFX driver) — that is what Windows' URS
-  (USB role switch) stack does on Qualcomm phones. Not needed for a docked setup.
+- **Role switch.** Switching between host (xHCI) and device (Windows' Synopsys UFX
+  driver) on a PC attach, as Windows' URS stack does on Qualcomm phones.
 - **SuperSpeed.** The PHY node also maps a combo PHY (`0x10AE0000`, `0x10AF0000`,
   `has_combo_phy = <1>`; on Exynos this is usually the USB3/DisplayPort PHY); start with USB 2.0 only and check `Platform.SuperSpeedPhyDisabled`.
 
@@ -121,6 +135,34 @@ is untouched because the r8s DT has no `snps,quirk-frame-length-adjustment`.
    WLAN_EN, the 0.95 V supply through ACPM, and the QCA6390 firmware (amss/m3/board data).
 4. The Windows Qualcomm driver is built for Qualcomm laptops and may expect Qualcomm
    platform pieces (PEP, board data in ACPI) we don't have.
+
+### Power: the blocker, and the probe (new)
+
+The Wi-Fi chip's 0.95 V supply (S2MPS19 `BUCK4M`, "VDD_WIFI_0P95") is **not on at boot**
+(no `regulator-boot-on` in the r8s DT), and the PMIC can only be reached through the ACPM
+co-processor (it owns the SPEEDY bus; that is why PmicDxe hung). So nothing PCIe can work
+until something talks to ACPM.
+
+`R8sProbe.efi` (UEFI Shell app, on the esp) does that, from Samsung's `acpm_ipc.c` /
+`acpm_mfd.c`: it reads the ACPM framework header and IPC channel table in the APM SRAM
+(`0x2039000 + 0x7000`), and sends PMIC read/write commands on channel 2 (the DT's
+`acpm-ipc-channel` for the PMIC) through the AP2APM mailbox (`0x15900000`). Modes:
+
+- `acpm` (read only): channel table, PMIC chip id, BUCK4M CTRL/OUT1.
+- `wifi`: BUCK4M on, WLAN_EN (gpb0-4) high, HSI1 PCIe clocks forced on, PHY isolation
+  released (PMU `0x718`), PHY/PCS set up with Samsung's GEN2 tables and the Qualcomm
+  Wi-Fi branches, controller reset, PERST, LTSSM, and on link-up the endpoint's config
+  space through the CFG0 window. A QCA6390 answers as `17CB:1101`.
+
+Run it with `tools\device\Probe-Wifi.ps1 [-Mode wifi] -Reboot` (phone in TWRP; or the
+installer's Tools page), then TWRP + `Pull-Logs.ps1` → `r8s-probe.txt`.
+
+If the link comes up, the next steps are: do the same bring-up in a DXE driver at
+ExitBootServices, describe the root port and an ECAM-shaped window for bus 1 in ACPI,
+and see whether Qualcomm's QCA6390 driver for Snapdragon laptops binds (it needs MSI or
+at least INTx through the ELBI interrupt, firmware files, and may want Qualcomm platform
+pieces). The ACPM client is also what sound (the CS35L41 supplies) and battery charging
+control would need.
 
 ### Options, in order of realism
 

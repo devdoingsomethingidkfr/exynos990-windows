@@ -5,7 +5,8 @@
  * Every S20 has a MAX77705 (charger, fuel gauge, USB-C) on the HSI2C_7 pins,
  * gpp1-6/7 in the PERIC0 pin controller (0x10430000, gpp1 at +0x20). Windows has
  * no driver for that I2C controller, so the bus is bit-banged here, like the
- * touch driver does on HSI2C_15. Read only: nothing is ever written to the chip.
+ * touch driver does on HSI2C_15. The battery side only reads; the USB-C side below writes
+ * the charger mode and the MUIC switch.
  *
  *   fuel gauge 0x36: RepSOC 0x06 (1/256 %), VCell 0x09 (78.125 uV), Current 0x0A
  *                    and AvgCurrent 0x0B (1.5625 uV / Rsense), RepCap 0x05,
@@ -20,8 +21,15 @@
  *
  * Which of gpp1-6/7 is SCL is probed (the fuel gauge must answer).
  *
+ * USB-C: every 500 ms the CCIC's CC state is read. An OTG device (we are the power source)
+ * gets the charger's 5 V boost and the D+/D- switch routed to the USB PHY (the MUIC opens it
+ * on every attach); a charger or PC, or nothing, gets buck + charging and no boost. Before
+ * this, UEFI's boost stayed on in Windows whatever was plugged in later.
+ *
  * Binds to ACPI\RWOA0007 (DSDT \_SB.BATT). Registry (Device Parameters), for
- * debugging: Found (1 = fuel gauge answered), Percent, mV, mA, Online.
+ * debugging: Found (0 = no answer, else the SCL pin), Percent, mV, mA, Online, CcStat,
+ * ChargerMode, OtgOn, and the USB controller's registers (Usb*: PHY UTMI/HSP, DWC3
+ * GCTL/GUCTL/GUSB2PHYCFG, xHCI PORTSC), refreshed when an OTG device is attached.
  *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  */
@@ -29,6 +37,7 @@
 #include <ntddk.h>
 #include <wdf.h>
 #include <batclass.h>
+#include <ntstrsafe.h>
 
 #define PINCTRL_PERIC0  0x10430000ULL
 #define PINCTRL_SIZE    0x1000
@@ -54,7 +63,30 @@
 #define CHG_DETAILS_01  0xB4
 
 #define NOMINAL_MV      3850
-#define REFRESH_MS      5000
+#define TICK_MS         500             /* USB-C state */
+#define REFRESH_TICKS   10              /* battery every 5 s */
+
+/* Charger mode (CHG_CNFG_00 [3:0]) and the USB-C controller (CCIC) page. */
+#define CHG_CNFG_00     0xB7
+#define CHG_CNFG_02     0xB9            /* [7:6] OTG_ILIM, 1 = 900 mA */
+#define CHG_CNFG_06     0xBD            /* [3:2] CHGPROT, 3 = unlocked */
+#define MODE_OTG_BITS   0x0A            /* boost + OTG: 4 -> E, 5 -> F, 0 -> A */
+#define MODE_BUCK_CHG   0x05
+#define USBC_ADDR       0x25
+#define USBC_UIC_INT    0x02
+#define USBC_CC_STATUS0 0x0A            /* [2:0] CCStat: 0 none, 1 we sink (charger/PC), 2 we source (OTG device) */
+#define USBC_OP_WRITE   0x21
+#define USBC_OP_END     0x41
+#define USBC_OP_READ    0x51
+#define OP_CTRL1_W      0x06
+#define MUIC_COM_USB    0x09
+#define CC_NONE         0
+#define CC_SINK         1
+#define CC_SOURCE       2
+
+/* USB registers shown in Device Parameters (read only). */
+#define USB_PHY_BASE    0x10C00000ULL   /* USBCON_UTMI +0x50, USBCON_HSP +0x54 */
+#define DWC3_BASE       0x10E00000ULL   /* xHCI caps at +0, DWC3 globals at +0xC100 */
 #define BATTERY_TAG     1
 
 typedef struct _READING {
@@ -85,6 +117,10 @@ typedef struct _DEVICE_CONTEXT {
     ULONG           FgResistor;     /* 0 = from DesignCap */
     READING         Last;
     LONGLONG        LastTime;
+    ULONG           Tick;
+    UCHAR           CcStat;         /* last seen, 0xFF = not read yet */
+    BOOLEAN         UsbcOk;
+    ULONG           OtgOn;          /* times the 5 V output was switched on */
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetContext)
@@ -265,6 +301,35 @@ ReadByteReg(PDEVICE_CONTEXT Ctx, UCHAR Addr, UCHAR Reg, UCHAR *Value)
     }
     *Value = (UCHAR)w;
     return TRUE;
+}
+
+/* S addr+W reg data... P */
+static BOOLEAN
+WriteRegs(PDEVICE_CONTEXT Ctx, UCHAR Addr, UCHAR Reg, const UCHAR *Data, ULONG Len)
+{
+    BOOLEAN ok;
+    ULONG i;
+    int tries;
+
+    for (tries = 0; tries < 3; tries++) {
+        Start(Ctx);
+        ok = WriteByte(Ctx, (UCHAR)(Addr << 1)) && WriteByte(Ctx, Reg);
+        for (i = 0; ok && i < Len; i++) {
+            ok = WriteByte(Ctx, Data[i]);
+        }
+        Stop(Ctx);
+        if (ok) {
+            return TRUE;
+        }
+        KeStallExecutionProcessor(100);
+    }
+    return FALSE;
+}
+
+static BOOLEAN
+WriteReg(PDEVICE_CONTEXT Ctx, UCHAR Addr, UCHAR Reg, UCHAR Value)
+{
+    return WriteRegs(Ctx, Addr, Reg, &Value, 1);
 }
 
 /* ---------------------------------------------------------------- MAX77705 */
@@ -501,6 +566,119 @@ DisableStatusNotify(PVOID Context)
     return STATUS_SUCCESS;
 }
 
+/* ---------------------------------------------------------------- USB-C */
+
+/* Route D+/D- to the USB PHY: the CCIC firmware opens its MUIC switch on every attach, and
+   Samsung's MUIC driver closes it again with this mailbox command (as UsbHostDxe does). */
+static VOID
+UsbcComUsb(PDEVICE_CONTEXT Ctx)
+{
+    UCHAR cmd[2] = { OP_CTRL1_W, MUIC_COM_USB }, v = 0;
+    USHORT echo = 0;
+    int i;
+
+    (VOID)ReadByteReg(Ctx, USBC_ADDR, USBC_UIC_INT, &v);           /* clear a stale APCmdRes */
+    if (!WriteRegs(Ctx, USBC_ADDR, USBC_OP_WRITE, cmd, 2) || !WriteReg(Ctx, USBC_ADDR, USBC_OP_END, 0)) {
+        return;
+    }
+    for (i = 0; i < 100; i++) {                                     /* up to 500 ms */
+        KeStallExecutionProcessor(5000);
+        if (ReadByteReg(Ctx, USBC_ADDR, USBC_UIC_INT, &v) && (v & 0x80)) {
+            break;
+        }
+    }
+    (VOID)ReadWord(Ctx, USBC_ADDR, USBC_OP_READ, &echo);
+}
+
+/* Charger mode for the USB-C state: an OTG device (we are the source) gets the 5 V boost;
+   a charger or PC, or nothing, gets buck + charging. The boost is never left on against
+   an incoming 5 V. Returns the mode written (or the current one). */
+static UCHAR
+UsbcSetMode(PDEVICE_CONTEXT Ctx, BOOLEAN Otg)
+{
+    UCHAR cnfg0 = 0, v = 0, mode, want;
+
+    if (!ReadByteReg(Ctx, CHG_ADDR, CHG_CNFG_00, &cnfg0)) {
+        return 0xFF;
+    }
+    mode = cnfg0 & 0x0F;
+    want = Otg ? (UCHAR)(mode | MODE_OTG_BITS) : (UCHAR)(mode & ~MODE_OTG_BITS);
+    if (!Otg && (want & 0x05) != 0x05) {
+        want = MODE_BUCK_CHG;               /* never leave buck/charging off */
+    }
+    if (want == mode) {
+        return mode;
+    }
+    if (ReadByteReg(Ctx, CHG_ADDR, CHG_CNFG_06, &v) && ((v >> 2) & 3) != 3) {
+        (VOID)WriteReg(Ctx, CHG_ADDR, CHG_CNFG_06, (UCHAR)(v | 0x0C));
+    }
+    if (Otg && ReadByteReg(Ctx, CHG_ADDR, CHG_CNFG_02, &v)) {
+        (VOID)WriteReg(Ctx, CHG_ADDR, CHG_CNFG_02, (UCHAR)((v & ~0xC0) | 0x40));
+    }
+    (VOID)WriteReg(Ctx, CHG_ADDR, CHG_CNFG_00, (UCHAR)((cnfg0 & 0xF0) | want));
+    return want;
+}
+
+/* Every tick: follow the USB-C attach state. Lock held. */
+static VOID
+UsbcPoll(PDEVICE_CONTEXT Ctx)
+{
+    UCHAR st = 0, cc, mode;
+
+    if (!Ctx->Found || !ReadByteReg(Ctx, USBC_ADDR, USBC_CC_STATUS0, &st)) {
+        return;
+    }
+    Ctx->UsbcOk = TRUE;
+    cc = st & 7;
+    if (cc == Ctx->CcStat) {
+        return;
+    }
+    Ctx->CcStat = cc;
+    mode = UsbcSetMode(Ctx, (BOOLEAN)(cc == CC_SOURCE));
+    if (cc == CC_SOURCE) {
+        Ctx->OtgOn++;
+        KeStallExecutionProcessor(100 * 1000);      /* 5 V up before the switch closes */
+        UsbcComUsb(Ctx);
+    }
+    SetValue(Ctx, L"CcStat", cc);
+    SetValue(Ctx, L"ChargerMode", mode);
+    SetValue(Ctx, L"OtgOn", Ctx->OtgOn);
+}
+
+/* USB controller registers, for debugging host mode (read only). */
+static VOID
+DumpUsb(PDEVICE_CONTEXT Ctx)
+{
+    PHYSICAL_ADDRESS pa;
+    volatile UCHAR *phy, *xhci;
+    ULONG caplen, ports, i;
+    WCHAR name[16];
+
+    pa.QuadPart = (LONGLONG)USB_PHY_BASE;
+    phy = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x1000, PAGE_READONLY | PAGE_NOCACHE);
+    if (phy != NULL) {
+        SetValue(Ctx, L"UsbUtmi", READ_REGISTER_ULONG((volatile ULONG *)(phy + 0x50)));
+        SetValue(Ctx, L"UsbHsp", READ_REGISTER_ULONG((volatile ULONG *)(phy + 0x54)));
+        MmUnmapIoSpace((PVOID)phy, 0x1000);
+    }
+    pa.QuadPart = (LONGLONG)DWC3_BASE;
+    xhci = (volatile UCHAR *)MmMapIoSpaceEx(pa, 0x10000, PAGE_READONLY | PAGE_NOCACHE);
+    if (xhci != NULL) {
+        SetValue(Ctx, L"UsbGsnpsid", READ_REGISTER_ULONG((volatile ULONG *)(xhci + 0xC120)));
+        SetValue(Ctx, L"UsbGctl", READ_REGISTER_ULONG((volatile ULONG *)(xhci + 0xC110)));
+        SetValue(Ctx, L"UsbGuctl", READ_REGISTER_ULONG((volatile ULONG *)(xhci + 0xC12C)));
+        SetValue(Ctx, L"UsbGusb2phycfg", READ_REGISTER_ULONG((volatile ULONG *)(xhci + 0xC200)));
+        caplen = READ_REGISTER_ULONG((volatile ULONG *)xhci) & 0xFF;
+        ports = (READ_REGISTER_ULONG((volatile ULONG *)(xhci + 4)) >> 24) & 0xFF;
+        SetValue(Ctx, L"UsbPorts", ports);
+        for (i = 0; i < ports && i < 4 && caplen != 0; i++) {
+            RtlStringCchPrintfW(name, 16, L"UsbPortsc%u", i + 1);
+            SetValue(Ctx, name, READ_REGISTER_ULONG((volatile ULONG *)(xhci + caplen + 0x400 + 0x10 * i)));
+        }
+        MmUnmapIoSpace((PVOID)xhci, 0x10000);
+    }
+}
+
 /* ---------------------------------------------------------------- WDF */
 
 VOID
@@ -508,12 +686,20 @@ EvtTimer(WDFTIMER Timer)
 {
     PDEVICE_CONTEXT ctx = GetContext(WdfTimerGetParentObject(Timer));
     READING before, after;
+    UCHAR cc;
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
+    cc = ctx->CcStat;
+    UsbcPoll(ctx);
     before = ctx->Last;
-    Refresh(ctx);
+    if (++ctx->Tick % REFRESH_TICKS == 0 || cc != ctx->CcStat) {
+        Refresh(ctx);
+    }
     after = ctx->Last;
     WdfWaitLockRelease(ctx->Lock);
+    if (cc != ctx->CcStat && ctx->CcStat == CC_SOURCE) {
+        DumpUsb(ctx);
+    }
 
     if (after.Valid != before.Valid || after.Percent != before.Percent ||
         after.Online != before.Online || after.Charging != before.Charging) {
@@ -527,7 +713,7 @@ EvtTimer(WDFTIMER Timer)
         }
         WdfWaitLockRelease(ctx->ClassLock);
     }
-    WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(REFRESH_MS));
+    WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(TICK_MS));
 }
 
 NTSTATUS
@@ -569,6 +755,11 @@ EvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
         }
     }
     SetValue(ctx, L"Found", ctx->Found ? ctx->PinScl : 0);   /* 0 = no answer, else the SCL pin */
+    ctx->CcStat = 0xFF;
+    if (ctx->Found) {
+        UsbcPoll(ctx);                  /* fixes the mode UEFI left (its boost is unconditional) */
+    }
+    DumpUsb(ctx);
     if (ctx->Found) {
         Refresh(ctx);
         SetValue(ctx, L"Percent", ctx->Last.Percent);
@@ -624,7 +815,7 @@ EvtSelfManagedIoInit(WDFDEVICE Device)
     ctx->ClassHandle = handle;
     WdfWaitLockRelease(ctx->ClassLock);
 
-    WdfTimerStart(ctx->Timer, WDF_REL_TIMEOUT_IN_MS(REFRESH_MS));
+    WdfTimerStart(ctx->Timer, WDF_REL_TIMEOUT_IN_MS(TICK_MS));
     return STATUS_SUCCESS;
 }
 

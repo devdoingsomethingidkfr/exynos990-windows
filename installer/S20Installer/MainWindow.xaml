@@ -313,6 +313,16 @@
               <Button Content="Put new drivers on the phone" Click="PushDrivers_Click" Margin="0,0,8,8"
                       ToolTip="Copies the work folder's drivers to the phone's esp, with an installer to run in Windows (Push-Drivers.ps1)."/>
             </WrapPanel>
+            <TextBlock Style="{StaticResource H2}" Text="Wi-Fi hardware test (phone in TWRP)"/>
+            <TextBlock Style="{StaticResource Body}" Foreground="{StaticResource Muted}">
+              Runs once on the next start, before Windows, and saves r8s-probe.txt; then boot TWRP and press "Get Windows' last log".
+              The read-only test switches nothing on. The power-on test turns the Wi-Fi chip's supply on and tries the PCIe link;
+              if the phone hangs there, hold Volume Down + Power (the test won't run twice).
+            </TextBlock>
+            <WrapPanel>
+              <Button Content="Wi-Fi test: read only" Click="ProbeAcpm_Click" Margin="0,0,8,8"/>
+              <Button Content="Wi-Fi test: power on + PCIe link" Click="ProbeWifi_Click" Margin="0,0,8,8"/>
+            </WrapPanel>
             <TextBlock Style="{StaticResource H2}" Text="This PC"/>
             <WrapPanel>
               <Button Content="Open the work folder" Click="OpenWork_Click" Margin="0,0,8,8"/>

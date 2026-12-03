@@ -91,6 +91,7 @@
   r8sPkg/Drivers/R8sParkDxe/R8sParkDxe.inf
   r8sPkg/Applications/R8sDiag/R8sDiag.inf
   r8sPkg/Applications/R8sTrace/R8sTrace.inf
+  r8sPkg/Applications/R8sProbe/R8sProbe.inf
 
   #
   # r8s-woa: UEFI Shell, built as a standalone Shell.efi (not in the FV).

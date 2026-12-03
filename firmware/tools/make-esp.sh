@@ -20,6 +20,7 @@ mkdir -p "$OUT"
 SHELL_EFI="${1:-}"
 DIAG_EFI="${2:-}"
 TRACE_EFI="${3:-}"
+PROBE_EFI="${4:-}"
 [[ -f "$SHELL_EFI" ]] || { echo "usage: make-esp.sh <Shell.efi> [R8sDiag.efi]" >&2; exit 1; }
 
 cat > "$TMP/startup.nsh" <<'EOF'
@@ -40,6 +41,14 @@ for %m in fs0 fs1 fs2 fs3
 endfor
 echo " "
 echo "If you can read this and the file list above, UFS reads work."
+for %m in fs0 fs1 fs2 fs3
+  if exist %m:\r8s-probe.cfg then
+    if exist %m:\EFI\r8s\R8sProbe.efi then
+      echo "Wi-Fi probe (saved to %m:\r8s-probe.txt) ..."
+      %m:\EFI\r8s\R8sProbe.efi
+    endif
+  endif
+endfor
 for %m in fs0 fs1 fs2 fs3
   if exist %m:\EFI\r8s\R8sDiag.efi then
     %m:\EFI\r8s\R8sDiag.efi
@@ -62,6 +71,10 @@ mcopy -i "$IMG" "$TMP/r8s-woa-esp.txt" ::/r8s-woa-esp.txt
 if [[ -f "$DIAG_EFI" ]]; then
   mmd   -i "$IMG" ::/EFI/r8s
   mcopy -i "$IMG" "$DIAG_EFI" ::/EFI/r8s/R8sDiag.efi
+fi
+if [[ -f "$PROBE_EFI" ]]; then
+  mmd   -i "$IMG" ::/EFI/r8s 2>/dev/null || true
+  mcopy -i "$IMG" "$PROBE_EFI" ::/EFI/r8s/R8sProbe.efi
 fi
 if [[ -f "$TRACE_EFI" ]]; then
   mmd   -i "$IMG" ::/EFI/r8s 2>/dev/null || true

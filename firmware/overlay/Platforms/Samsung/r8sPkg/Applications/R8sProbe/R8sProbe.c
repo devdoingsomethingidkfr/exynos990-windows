@@ -1,0 +1,663 @@
+/** @file
+  r8s-woa: Wi-Fi hardware probe (QCA6390 on PCIe GEN2 channel 0). UEFI Shell app.
+
+  Run by startup.nsh when \r8s-probe.cfg exists on the ESP (Probe-Wifi.ps1 writes it). The
+  cfg holds the mode; it is deleted first thing, so a hang can't repeat on the next boot.
+  Everything is logged to \r8s-probe.txt (Pull-Logs.ps1 fetches it).
+
+    acpm   read only: the ACPM co-processor's IPC channel table (APM SRAM), and the PMIC
+           registers of the Wi-Fi supply (S2MPS19 BUCK4M) read through ACPM IPC.
+    wifi   acpm, then: BUCK4M on (VDD_WIFI_0P95: not on at boot, and only ACPM can reach
+           the PMIC), WLAN_EN high, the PCIe GEN2 PHY/controller brought up as Samsung's
+           kernel does for a Qualcomm Wi-Fi endpoint (pcie-exynos-host-v0.c,
+           pcie-exynos9830-v0-cal.c), link training, then the endpoint's config space read
+           through the CFG0 window. Leaves the chip powered.
+
+  Hardware facts from the stock r8s DT (exynos9830-pcie.dtsi, exynos990-r8s_common.dtsi,
+  exynos990-r8s_pm_00.dtsi) and Samsung's kernel (acpm_ipc.c, acpm_mfd.c).
+
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include <Uefi.h>
+#include <Library/UefiLib.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Library/IoLib.h>
+#include <Library/PrintLib.h>
+#include <Library/BaseLib.h>
+#include <Library/DxeServicesTableLib.h>
+#include <Protocol/LoadedImage.h>
+#include <Protocol/SimpleFileSystem.h>
+#include <Guid/FileInfo.h>
+
+// ---------------------------------------------------------------- addresses
+
+#define APM_MAILBOX     0x15900000      // AP2APM mailbox
+#define APM_SRAM        0x02039000      // APM SRAM (0x38000)
+#define APM_SRAM_SIZE   0x38000
+#define ACPM_INITDATA   0x7000          // struct acpm_framework, offset in SRAM
+#define MBOX_INTGR0     0x08
+#define MBOX_INTCR1     0x20
+#define MBOX_INTSR1     0x28
+#define ACPM_MFD_CH     2               // DT acpm-ipc-channel for the PMIC (acpm_mfd)
+
+#define S2MPS19_PMIC    0x01            // "type": I2C address of the PMIC page
+#define S2MPS19_SPEEDY  0               // "channel": main PMIC bus
+#define B4M_CTRL        0x26            // [7:6] enable (3 = on)
+#define B4M_OUT1        0x27
+#define PMIC_ID_TOP_REG 0x00            // TOP page reg 0: chip id
+
+#define PERIC1_PINCTRL  0x10730000      // gpb0 at +0xE0 (WLAN_EN = gpb0-4)
+#define HSI1_PINCTRL    0x13040000      // gpf0 at +0x00 (CLKREQ gpf0-0 func 2, PERST gpf0-1 out)
+#define BANK_GPB0       0xE0
+#define BANK_GPF0       0x00
+
+#define CMU_HSI1        0x13000000
+#define PMU_BASE        0x15860000
+#define PMU_PCIE0_PHY   0x718           // [0] PHY isolation release
+
+#define PCIE_ELBI       0x133B0000
+#define PCIE_PHY        0x133E0000
+#define PCIE_SYSREG     0x13021044
+#define PCIE_DBI        0x133F0000
+#define PCIE_PCS        0x133D0000
+#define PCIE_CFG        0x11FFE000      // CFG0 window, 8 KB
+
+// ELBI
+#define ELBI_IRQ_PULSE         0x000
+#define ELBI_LTSSM_EN          0x02C
+#define ELBI_LINKUP            0x074
+#define ELBI_PM_DSTATE         0x088
+#define ELBI_EXIT_L1_MODE      0x0F4
+#define ELBI_LINKDOWN_RST_SEL  0x1B8
+#define ELBI_SOFT_CORE_RESET   0x1D0
+#define ELBI_INIT_RSTN         0x288
+#define ELBI_CMN_RSTN          0x28C
+#define ELBI_LANE_RSTN         0x290
+#define ELBI_TRSV_RSTN         0x294
+#define ELBI_QCH_SEL           0x2C8
+
+// DBI (root port config space + port logic)
+#define DBI_LINK_CTRL_STAT     0x80
+#define DBI_PORT_LINK_CTRL     0x710
+#define DBI_GEN2_CTRL          0x80C
+#define DBI_MISC_CONTROL       0x8BC
+#define DBI_AUX_CLK_FREQ       0xB40
+#define DBI_L1_SUBSTATES       0xB44
+#define ATU_VIEWPORT           0x900
+#define ATU_CR1                0x904
+#define ATU_CR2                0x908
+#define ATU_LOWER_BASE         0x90C
+#define ATU_UPPER_BASE         0x910
+#define ATU_LIMIT              0x914
+#define ATU_LOWER_TARGET       0x918
+#define ATU_UPPER_TARGET       0x91C
+
+// ---------------------------------------------------------------- log
+
+STATIC EFI_FILE_PROTOCOL  *mRoot;
+STATIC EFI_FILE_PROTOCOL  *mLog;
+
+STATIC
+VOID
+Log (
+  IN CONST CHAR16  *Fmt,
+  ...
+  )
+{
+  VA_LIST  Args;
+  CHAR16   Buf[256];
+  CHAR8    Ascii[256];
+  UINTN    Len;
+
+  VA_START (Args, Fmt);
+  UnicodeVSPrint (Buf, sizeof (Buf), Fmt, Args);
+  VA_END (Args);
+  Print (L"%s", Buf);
+  if (mLog != NULL) {
+    UnicodeStrToAsciiStrS (Buf, Ascii, sizeof (Ascii));
+    Len = AsciiStrLen (Ascii);
+    mLog->Write (mLog, &Len, Ascii);
+    mLog->Flush (mLog);              // written line by line: a hang still leaves the log
+  }
+}
+
+STATIC
+VOID
+OpenFiles (
+  IN  EFI_HANDLE  ImageHandle,
+  OUT CHAR8       *Mode,
+  IN  UINTN       ModeSize
+  )
+{
+  EFI_LOADED_IMAGE_PROTOCOL        *Img;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
+  EFI_FILE_PROTOCOL                *Cfg;
+  UINTN                            Size;
+
+  Mode[0] = 0;
+  if (EFI_ERROR (gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&Img)) ||
+      EFI_ERROR (gBS->HandleProtocol (Img->DeviceHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) ||
+      EFI_ERROR (Fs->OpenVolume (Fs, &mRoot)))
+  {
+    return;
+  }
+
+  // Read the mode, then delete the cfg before doing anything risky.
+  if (!EFI_ERROR (mRoot->Open (mRoot, &Cfg, L"\\r8s-probe.cfg", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0))) {
+    Size = ModeSize - 1;
+    if (EFI_ERROR (Cfg->Read (Cfg, &Size, Mode))) {
+      Size = 0;
+    }
+    Mode[Size] = 0;
+    while (Size > 0 && (Mode[Size - 1] == '\n' || Mode[Size - 1] == '\r' || Mode[Size - 1] == ' ')) {
+      Mode[--Size] = 0;
+    }
+    Cfg->Delete (Cfg);             // closes it too
+    mRoot->Flush (mRoot);
+  }
+
+  if (!EFI_ERROR (mRoot->Open (mRoot, &mLog, L"\\r8s-probe.txt", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0))) {
+    mLog->Delete (mLog);           // start a fresh file
+    mLog = NULL;
+  }
+  mRoot->Open (mRoot, &mLog, L"\\r8s-probe.txt", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0);
+}
+
+#define R32(a)       MmioRead32 ((UINTN)(a))
+#define W32(a, v)    MmioWrite32 ((UINTN)(a), (UINT32)(v))
+#define SET32(a, m)  W32 ((a), R32 (a) | (m))
+#define CLR32(a, m)  W32 ((a), R32 (a) & ~(UINT32)(m))
+
+// ---------------------------------------------------------------- MMIO mapping
+
+// Not all of these are in the firmware's memory map: add them to the GCD as uncached MMIO,
+// which makes the CPU driver map them. Already-mapped ranges are left alone.
+STATIC
+BOOLEAN
+MapIo (
+  IN EFI_PHYSICAL_ADDRESS  Base,
+  IN UINT64                Size,
+  IN CONST CHAR16          *Name
+  )
+{
+  EFI_GCD_MEMORY_SPACE_DESCRIPTOR  Desc;
+  EFI_STATUS                       Status;
+
+  Status = gDS->GetMemorySpaceDescriptor (Base, &Desc);
+  if (!EFI_ERROR (Status) && (Desc.GcdMemoryType != EfiGcdMemoryTypeNonExistent)) {
+    if ((Desc.Attributes & (EFI_MEMORY_UC | EFI_MEMORY_WC | EFI_MEMORY_WT | EFI_MEMORY_WB)) == 0) {
+      gDS->SetMemorySpaceAttributes (Base, Size, EFI_MEMORY_UC);
+    }
+    return TRUE;
+  }
+  Status = gDS->AddMemorySpace (EfiGcdMemoryTypeMemoryMappedIo, Base, Size, EFI_MEMORY_UC | EFI_MEMORY_RUNTIME);
+  if (!EFI_ERROR (Status)) {
+    Status = gDS->SetMemorySpaceAttributes (Base, Size, EFI_MEMORY_UC);
+  }
+  if (EFI_ERROR (Status)) {
+    Log (L"map %s 0x%lx +0x%lx ... %r\n", Name, Base, Size, Status);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+// ---------------------------------------------------------------- ACPM IPC
+
+typedef struct {
+  UINT32  Id, Type, Poll;
+  UINT32  TxFront, TxRear, TxBase;      // AP -> APM ("rx" from the APM's side)
+  UINT32  RxFront, RxRear, RxBase;      // APM -> AP
+  UINT32  Len, Size;
+} ACPM_CH;
+
+STATIC ACPM_CH  mCh;
+STATIC UINT32   mSeq = 1;
+
+STATIC
+BOOLEAN
+AcpmInit (
+  VOID
+  )
+{
+  UINTN   Fw = APM_SRAM + ACPM_INITDATA;
+  UINT32  IpcChannels, IpcApMax, i, Base;
+
+  IpcChannels = R32 (Fw + 8);
+  IpcApMax    = R32 (Fw + 24);
+  Log (L"ACPM framework at SRAM+0x%x: plugins %d, ipc_channels 0x%x, num_ipc %d, ipc_ap_max %d, ipc_max %d\n",
+       ACPM_INITDATA, R32 (Fw + 4), IpcChannels, R32 (Fw + 12), IpcApMax, R32 (Fw + 40));
+  if ((IpcApMax == 0) || (IpcApMax > 32) || (IpcChannels == 0) || (IpcChannels >= APM_SRAM_SIZE)) {
+    Log (L"  framework header doesn't look valid: no IPC.\n");
+    return FALSE;
+  }
+
+  for (i = 0; i < IpcApMax; i++) {
+    Base = APM_SRAM + IpcChannels + i * 72;        // struct ipc_channel
+    Log (
+      L"  ch%-2d id %2d type %d owner %d poll %d  q %d x %d B  to-APM front %d rear %d  from-APM front %d rear %d\n",
+      i, R32 (Base), R32 (Base + 12), R32 (Base + 8), R32 (Base + 68), R32 (Base + 52), R32 (Base + 56),
+      R32 (APM_SRAM + R32 (Base + 20)), R32 (APM_SRAM + R32 (Base + 16)),
+      R32 (APM_SRAM + R32 (Base + 44)), R32 (APM_SRAM + R32 (Base + 40))
+      );
+  }
+
+  Base        = APM_SRAM + IpcChannels + ACPM_MFD_CH * 72;
+  mCh.Id      = R32 (Base);
+  mCh.Type    = R32 (Base + 12);
+  mCh.Poll    = R32 (Base + 68);
+  mCh.TxRear  = APM_SRAM + R32 (Base + 16);       // ch.rx_rear
+  mCh.TxFront = APM_SRAM + R32 (Base + 20);       // ch.rx_front
+  mCh.TxBase  = APM_SRAM + R32 (Base + 24);       // ch.rx_base
+  mCh.RxRear  = APM_SRAM + R32 (Base + 40);       // ch.tx_rear
+  mCh.RxFront = APM_SRAM + R32 (Base + 44);       // ch.tx_front
+  mCh.RxBase  = APM_SRAM + R32 (Base + 48);       // ch.tx_base
+  mCh.Len     = R32 (Base + 52);
+  mCh.Size    = R32 (Base + 56);
+  if ((mCh.Len == 0) || (mCh.Len > 64) || (mCh.Size < 16) || (mCh.Size > 64)) {
+    Log (L"  PMIC channel %d has an odd queue (%d x %d): no IPC.\n", ACPM_MFD_CH, mCh.Len, mCh.Size);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+// One command on the PMIC channel; Cmd[0..3] in, the answer out. EFI_TIMEOUT after 100 ms.
+STATIC
+EFI_STATUS
+AcpmSend (
+  IN OUT UINT32  Cmd[4]
+  )
+{
+  UINT32  Front, Rear, Next, Seq, i, j, Got;
+
+  Front = R32 (mCh.TxFront);
+  Next  = (Front + 1) % mCh.Len;
+  for (i = 0; i < 1000 && Next == R32 (mCh.TxRear); i++) {
+    gBS->Stall (100);
+  }
+  if (Next == R32 (mCh.TxRear)) {
+    return EFI_NOT_READY;                          // queue full
+  }
+
+  Seq = mSeq;
+  mSeq = (mSeq % 63) + 1;
+  Cmd[0] = (Cmd[0] & ~(0x3FU << 16)) | (Seq << 16);
+  for (j = 0; j < mCh.Size / 4; j++) {
+    W32 (mCh.TxBase + mCh.Size * Front + 4 * j, j < 4 ? Cmd[j] : 0);
+  }
+  W32 (mCh.TxFront, Next);
+  W32 (APM_MAILBOX + MBOX_INTGR0, (1U << mCh.Id) << 16);
+
+  for (i = 0; i < 1000; i++) {                      // 100 ms
+    Front = R32 (mCh.RxFront);
+    Rear  = R32 (mCh.RxRear);
+    for (j = Rear; j != Front; j = (j + 1) % mCh.Len) {
+      Got = R32 (mCh.RxBase + mCh.Size * j);
+      if (((Got >> 16) & 0x3F) == Seq) {
+        Cmd[0] = Got;
+        Cmd[1] = R32 (mCh.RxBase + mCh.Size * j + 4);
+        Cmd[2] = R32 (mCh.RxBase + mCh.Size * j + 8);
+        Cmd[3] = R32 (mCh.RxBase + mCh.Size * j + 12);
+        if (j != Rear) {                            // as the kernel: move the oldest into the hole
+          UINT32  k;
+          for (k = 0; k < mCh.Size / 4; k++) {
+            W32 (mCh.RxBase + mCh.Size * j + 4 * k, R32 (mCh.RxBase + mCh.Size * Rear + 4 * k));
+          }
+        }
+        W32 (mCh.RxRear, (Rear + 1) % mCh.Len);
+        W32 (APM_MAILBOX + MBOX_INTCR1, 1U << mCh.Id);
+        return EFI_SUCCESS;
+      }
+    }
+    gBS->Stall (100);
+  }
+  return EFI_TIMEOUT;
+}
+
+// acpm_mfd protocol: cmd[0] = reg | type << 8 | channel << 12; cmd[1] = func | value << 8;
+// answer: cmd[1] bits 15:8 = data, 31:24 = return code.
+STATIC
+EFI_STATUS
+PmicRead (
+  IN  UINT8  Type,
+  IN  UINT8  Reg,
+  OUT UINT8  *Val
+  )
+{
+  UINT32      Cmd[4] = { 0 };
+  EFI_STATUS  Status;
+
+  Cmd[0] = Reg | ((UINT32)(Type & 0xF) << 8) | ((UINT32)S2MPS19_SPEEDY << 12);
+  Cmd[1] = 0;                                       // FUNC_READ
+  Status = AcpmSend (Cmd);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  *Val = (UINT8)(Cmd[1] >> 8);
+  return ((Cmd[1] >> 24) & 0xFF) ? EFI_DEVICE_ERROR : EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+PmicWrite (
+  IN UINT8  Type,
+  IN UINT8  Reg,
+  IN UINT8  Val
+  )
+{
+  UINT32      Cmd[4] = { 0 };
+  EFI_STATUS  Status;
+
+  Cmd[0] = Reg | ((UINT32)(Type & 0xF) << 8) | ((UINT32)S2MPS19_SPEEDY << 12);
+  Cmd[1] = 1 | ((UINT32)Val << 8);                  // FUNC_WRITE
+  Status = AcpmSend (Cmd);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  return ((Cmd[1] >> 24) & 0xFF) ? EFI_DEVICE_ERROR : EFI_SUCCESS;
+}
+
+// ---------------------------------------------------------------- GPIO
+
+STATIC
+VOID
+GpioOut (
+  IN UINTN   Bank,
+  IN UINT32  Pin,
+  IN UINT32  Value
+  )
+{
+  W32 (Bank + 4, (R32 (Bank + 4) & ~(1U << Pin)) | ((Value & 1) << Pin));
+  W32 (Bank + 0, (R32 (Bank + 0) & ~(0xFU << (Pin * 4))) | (1U << (Pin * 4)));
+}
+
+STATIC
+VOID
+GpioFunc (
+  IN UINTN   Bank,
+  IN UINT32  Pin,
+  IN UINT32  Func
+  )
+{
+  W32 (Bank + 0, (R32 (Bank + 0) & ~(0xFU << (Pin * 4))) | (Func << (Pin * 4)));
+}
+
+// ---------------------------------------------------------------- PCIe GEN2 (ch0)
+
+// pcie-exynos9830-v0-cal.c exynos_pcie_phy_config(), "26MHz gen2", EP_QC_WIFI branches.
+STATIC CONST UINT8  mCmn[48] = {
+  0x01, 0xE1, 0x05, 0x00, 0x88, 0x88, 0x88, 0x0C, 0x71, 0x45, 0x65, 0x24, 0x33, 0x18, 0xE3, 0xFC,
+  0xD8, 0x05, 0xE6, 0x80, 0x00, 0x00, 0x00, 0x00, 0x60, 0x11, 0x00, 0xA0, 0x05, 0x04, 0x18, 0x88,
+  0xC0, 0xFF, 0x9B, 0x52, 0x22, 0x30, 0x4F, 0xDC, 0x40, 0x00, 0x00, 0x00, 0x00, 0x0B, 0x00, 0x80,
+};
+STATIC CONST UINT8  mTrsv[80] = {
+  0x31, 0x40, 0x37, 0x99, 0x85, 0x00, 0xC0, 0xFF, 0xFF, 0x3F, 0x8C, 0xC8, 0x02, 0x01, 0x88, 0x80,
+  0x06, 0x90, 0x6C, 0x66, 0x09, 0x61, 0x42, 0x44, 0xC6, 0x50, 0x0A, 0x33, 0x58, 0xE7, 0x20, 0x22,
+  0x80, 0x38, 0x05, 0x85, 0x00, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x55, 0x15, 0xAC, 0xAA, 0x3E, 0x00,
+  0x00, 0x00, 0x20, 0x3F, 0x00, 0x03, 0x40, 0x00, 0x10, 0x07, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x05, 0x85, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+STATIC
+VOID
+PciePhyConfig (
+  VOID
+  )
+{
+  UINT32  i, v;
+
+  SET32 (PCIE_SYSREG, BIT1);                                         // PCS_HIGH_SPEED
+  v = R32 (PCIE_SYSREG + 0xC);
+  v = (((v & ~(0xFU << 4)) & ~(0xFU << 2)) | (0x3U << 2)) & ~BIT1;
+  W32 (PCIE_SYSREG + 0xC, v);
+  SET32 (PCIE_SYSREG + 0xC, BIT12);                                  // lane0 enable
+
+  W32 (PCIE_ELBI + ELBI_INIT_RSTN, 1);
+  W32 (PCIE_ELBI + ELBI_LANE_RSTN, 1);
+  W32 (PCIE_ELBI + ELBI_TRSV_RSTN, 1);
+  W32 (PCIE_ELBI + ELBI_CMN_RSTN, 1);
+  gBS->Stall (10);
+  W32 (PCIE_ELBI + ELBI_INIT_RSTN, 0);
+  W32 (PCIE_ELBI + ELBI_LANE_RSTN, 0);
+  W32 (PCIE_ELBI + ELBI_TRSV_RSTN, 0);
+  W32 (PCIE_ELBI + ELBI_CMN_RSTN, 0);
+  gBS->Stall (10);
+  W32 (PCIE_ELBI + ELBI_INIT_RSTN, 1);
+
+  for (i = 0; i < 48; i++) {
+    W32 (PCIE_PHY + i * 4, mCmn[i]);
+  }
+  for (i = 0; i < 80; i++) {
+    W32 (PCIE_PHY + (0x30 + i) * 4, mTrsv[i]);
+  }
+
+  W32 (PCIE_PCS + 0xF8, 0x70);                                       // tx latency
+  W32 (PCIE_PCS + 0x100, 0x89);                                      // refclk out (QC Wi-Fi)
+  W32 (PCIE_PCS + 0x104, 0x50);
+  v = R32 (PCIE_PCS + 0xC);
+  W32 (PCIE_PCS + 0xC, v & ~(BIT1 | BIT4));
+  W32 (PCIE_PHY + 0x11C, (R32 (PCIE_PHY + 0x11C) & ~(0xFU << 1)) | (0x4U << 1));
+  W32 (PCIE_PHY + 0x120, (R32 (PCIE_PHY + 0x120) & ~(0x1FU << 1)) | (0x6U << 1));
+
+  gBS->Stall (1000);
+  W32 (PCIE_ELBI + ELBI_LANE_RSTN, 1);
+  W32 (PCIE_ELBI + ELBI_TRSV_RSTN, 1);
+  W32 (PCIE_ELBI + ELBI_CMN_RSTN, 1);
+  gBS->Stall (5000);
+}
+
+STATIC
+VOID
+PcieSetupRc (
+  VOID
+  )
+{
+  UINT32  v;
+
+  // dw_pcie_setup: one lane.
+  W32 (PCIE_DBI + DBI_PORT_LINK_CTRL, (R32 (PCIE_DBI + DBI_PORT_LINK_CTRL) & ~(0x3FU << 16)) | (1U << 16));
+  W32 (PCIE_DBI + DBI_GEN2_CTRL, (R32 (PCIE_DBI + DBI_GEN2_CTRL) & ~(0x1FU << 8)) | (1U << 8));
+  // dw_pcie_setup_rc: BARs, interrupt pin, bus numbers, command.
+  W32 (PCIE_DBI + 0x10, 0x00000004);
+  W32 (PCIE_DBI + 0x14, 0);
+  W32 (PCIE_DBI + DBI_MISC_CONTROL, 1);                              // RO registers writable
+  W32 (PCIE_DBI + 0x3C, (R32 (PCIE_DBI + 0x3C) & 0xFFFF00FF) | 0x100);
+  W32 (PCIE_DBI + 0x18, (R32 (PCIE_DBI + 0x18) & 0xFF000000) | 0x00FF0100);
+  W32 (PCIE_DBI + 0x04, (R32 (PCIE_DBI + 0x04) & 0xFFFF0000) | 0x0107);
+  // exynos_pcie_setup_rc
+  W32 (PCIE_DBI + 0x00, 0xA5A0144D);                                 // Samsung / 0xA5A0 (cosmetic, as the kernel)
+  v = R32 (PCIE_DBI + 0x70 + 0x0C);                                  // LNKCAP: x1, 5 GT/s, L1 exit 64 us
+  v &= ~((7U << 15) | (0x3FU << 4) | 0xFU);
+  v |= (6U << 15) | (1U << 4) | 2U;
+  W32 (PCIE_DBI + 0x70 + 0x0C, v);
+  W32 (PCIE_DBI + DBI_AUX_CLK_FREQ, 0x1A);                          // 26 MHz
+  W32 (PCIE_DBI + DBI_L1_SUBSTATES, 0xEA);
+  W32 (PCIE_DBI + 0x40 + 4, 0);                                      // PM control/status
+  SET32 (PCIE_DBI + 0x70 + 0x10, BIT5);                              // retrain link
+  W32 (PCIE_DBI + 0x70 + 0x30, (R32 (PCIE_DBI + 0x70 + 0x30) & ~0xFU) | 2);   // target GEN2
+  SET32 (PCIE_DBI + DBI_LINK_CTRL_STAT, BIT7);                       // extended synch (QC Wi-Fi)
+}
+
+STATIC
+BOOLEAN
+PcieTrain (
+  VOID
+  )
+{
+  UINT32  Try, i, v = 0;
+
+  for (Try = 0; Try < 5; Try++) {
+    SET32 (PCIE_PCS + 0xEC, BIT3);                                   // ignore rx elecidle during DBI access
+    PciePhyConfig ();
+    W32 (PCIE_ELBI + ELBI_SOFT_CORE_RESET, 0);
+    gBS->Stall (20);
+    W32 (PCIE_ELBI + ELBI_SOFT_CORE_RESET, 1);
+    gBS->Stall (10000);
+    GpioOut (HSI1_PINCTRL + BANK_GPF0, 1, 1);                        // PERST high
+    gBS->Stall (20000);
+    SET32 (PCIE_ELBI + ELBI_EXIT_L1_MODE, BIT0 | BIT4);
+    W32 (PCIE_ELBI + ELBI_LINKDOWN_RST_SEL, BIT1);
+    CLR32 (PCIE_ELBI + ELBI_QCH_SEL, 0xFFF);                         // no clock gating
+    PcieSetupRc ();
+    CLR32 (PCIE_PCS + 0xEC, BIT3);
+    Log (L"  try %d: D-state %x, linkup reg %x before LTSSM\n", Try + 1,
+         R32 (PCIE_ELBI + ELBI_PM_DSTATE) & 7, R32 (PCIE_ELBI + ELBI_LINKUP));
+    W32 (PCIE_ELBI + ELBI_LTSSM_EN, 1);
+    for (i = 0; i < 12000; i++) {                                    // 120 ms, as the kernel
+      v = R32 (PCIE_ELBI + ELBI_LINKUP) & 0x1F;
+      if ((v >= 0x0D) && (v <= 0x14)) {
+        Log (L"  LINK UP (LTSSM 0x%x) after %d us\n", v, i * 10);
+        return TRUE;
+      }
+      gBS->Stall (10);
+    }
+    Log (L"  no link: LTSSM 0x%x (0x00-0x02 detect: nothing answered; 0x03-0x0C polling/config: it's there but training fails)\n", v);
+    GpioOut (HSI1_PINCTRL + BANK_GPF0, 1, 0);                        // PERST low, retry
+    W32 (PCIE_ELBI + ELBI_LTSSM_EN, 0);
+    gBS->Stall (10000);
+  }
+  return FALSE;
+}
+
+STATIC
+VOID
+PcieReadEndpoint (
+  VOID
+  )
+{
+  UINT32  i, Id, v;
+
+  v = R32 (PCIE_DBI + DBI_LINK_CTRL_STAT);
+  Log (L"  link: GEN%d x%d\n", (v >> 16) & 0xF, (v >> 20) & 0x3F);
+  W32 (PCIE_ELBI + ELBI_IRQ_PULSE, R32 (PCIE_ELBI + ELBI_IRQ_PULSE));
+
+  // iATU viewport 1: CFG0 to bus 1, device 0, function 0.
+  W32 (PCIE_DBI + ATU_VIEWPORT, 1);
+  W32 (PCIE_DBI + ATU_LOWER_BASE, PCIE_CFG);
+  W32 (PCIE_DBI + ATU_UPPER_BASE, 0);
+  W32 (PCIE_DBI + ATU_LIMIT, PCIE_CFG + 0x2000 - 1);
+  W32 (PCIE_DBI + ATU_LOWER_TARGET, 1U << 24);
+  W32 (PCIE_DBI + ATU_UPPER_TARGET, 0);
+  W32 (PCIE_DBI + ATU_CR1, 4);                                       // CFG0
+  W32 (PCIE_DBI + ATU_CR2, BIT31);
+  gBS->Stall (100);
+
+  Id = R32 (PCIE_CFG);
+  Log (L"  endpoint: vendor %04x device %04x%s\n", Id & 0xFFFF, Id >> 16,
+       (Id == 0x110117CB) ? L"  = Qualcomm QCA6390 (Windows: PCI\\VEN_17CB&DEV_1101)" : L"");
+  for (i = 0; i < 0x40; i += 16) {
+    Log (L"  cfg %02x: %08x %08x %08x %08x\n", i, R32 (PCIE_CFG + i), R32 (PCIE_CFG + i + 4),
+         R32 (PCIE_CFG + i + 8), R32 (PCIE_CFG + i + 12));
+  }
+}
+
+// ---------------------------------------------------------------- main
+
+EFI_STATUS
+EFIAPI
+R8sProbeMain (
+  IN EFI_HANDLE        ImageHandle,
+  IN EFI_SYSTEM_TABLE  *SystemTable
+  )
+{
+  CHAR8       Mode[32];
+  BOOLEAN     Ipc, Wifi;
+  UINT8       Ctrl = 0, Out = 0, Id = 0;
+  EFI_STATUS  Status;
+  UINT32      i;
+
+  OpenFiles (ImageHandle, Mode, sizeof (Mode));
+  Wifi = (AsciiStrCmp (Mode, "wifi") == 0);
+  Log (L"=== r8s-woa Wi-Fi probe, mode '%a' ===\n", Mode[0] ? Mode : "acpm");
+
+  if (!MapIo (APM_SRAM & ~0xFFFULL, 0x39000, L"APM SRAM") || !MapIo (APM_MAILBOX, 0x1000, L"APM mailbox") ||
+      !MapIo (PERIC1_PINCTRL, 0x1000, L"PERIC1 pinctrl") || !MapIo (HSI1_PINCTRL, 0x1000, L"HSI1 pinctrl") ||
+      !MapIo (CMU_HSI1, 0x8000, L"CMU HSI1") || !MapIo (PMU_BASE, 0x4000, L"PMU") ||
+      !MapIo (0x13020000, 0x10000, L"SYSREG HSI1"))
+  {
+    Log (L"Can't map the registers; stopping.\n");
+    goto Done;
+  }
+
+  // 1. ACPM
+  Ipc = AcpmInit ();
+  if (Ipc) {
+    Log (L"PMIC channel: id %d type %d poll %d, queue %d x %d B\n", mCh.Id, mCh.Type, mCh.Poll, mCh.Len, mCh.Size);
+    Status = PmicRead (0x00, PMIC_ID_TOP_REG, &Id);
+    Log (L"S2MPS19 TOP reg 0x00 (chip id)          ... %r  0x%02x\n", Status, Id);
+    Status = PmicRead (S2MPS19_PMIC, B4M_CTRL, &Ctrl);
+    Log (L"S2MPS19 BUCK4M CTRL (VDD_WIFI_0P95)     ... %r  0x%02x (%a)\n", Status, Ctrl, (Ctrl & 0xC0) ? "on" : "off");
+    Status = PmicRead (S2MPS19_PMIC, B4M_OUT1, &Out);
+    Log (L"S2MPS19 BUCK4M OUT1                     ... %r  0x%02x\n", Status, Out);
+    if (EFI_ERROR (Status)) {
+      Ipc = FALSE;
+    }
+  }
+
+  Log (L"WLAN_EN gpb0-4: CON %08x DAT %02x;  PERST gpf0-1 / CLKREQ gpf0-0: CON %08x DAT %02x\n",
+       R32 (PERIC1_PINCTRL + BANK_GPB0), R32 (PERIC1_PINCTRL + BANK_GPB0 + 4),
+       R32 (HSI1_PINCTRL + BANK_GPF0), R32 (HSI1_PINCTRL + BANK_GPF0 + 4));
+  Log (L"CMU_HSI1 PCIE_USER mux %08x; gates:", R32 (CMU_HSI1 + 0x620));
+  for (i = 0x2000; i <= 0x2038; i += 4) {
+    if ((i == 0x2000) || (i >= 0x2024)) {
+      Log (L" %x=%08x", i, R32 (CMU_HSI1 + i));
+    }
+  }
+  Log (L"\nPMU PCIE0 PHY control (0x718) %08x; sysreg %08x %08x\n", R32 (PMU_BASE + PMU_PCIE0_PHY),
+       R32 (PCIE_SYSREG), R32 (PCIE_SYSREG + 0xC));
+
+  if (!Wifi) {
+    Log (L"Read-only run done. Run Probe-Wifi.ps1 -Mode wifi for the bring-up.\n");
+    goto Done;
+  }
+
+  // 2. Power
+  Log (L"--- bring-up ---\n");
+  if (!Ipc) {
+    Log (L"No ACPM IPC: can't switch the Wi-Fi supply on. Trying the link anyway (it fails if BUCK4M is off).\n");
+  } else if ((Ctrl & 0xC0) != 0xC0) {
+    Status = PmicWrite (S2MPS19_PMIC, B4M_CTRL, (UINT8)(Ctrl | 0xC0));
+    PmicRead (S2MPS19_PMIC, B4M_CTRL, &Ctrl);
+    Log (L"BUCK4M on                               ... %r  CTRL now 0x%02x\n", Status, Ctrl);
+    gBS->Stall (5000);
+  }
+  GpioOut (PERIC1_PINCTRL + BANK_GPB0, 4, 1);
+  Log (L"WLAN_EN high; waiting 100 ms\n");
+  gBS->Stall (100000);
+
+  // 3. Clocks, PHY isolation, pins
+  if (!MapIo (0x133B0000, 0x50000, L"PCIe GEN2") || !MapIo (0x11000000, 0x1000000, L"PCIe window")) {
+    Log (L"Can't map the PCIe registers; stopping.\n");
+    goto Done;
+  }
+  for (i = 0x2024; i <= 0x2038; i += 4) {
+    SET32 (CMU_HSI1 + i, BIT20 | BIT21);                             // manual, on
+  }
+  SET32 (CMU_HSI1 + 0x2000, BIT20 | BIT21);
+  SET32 (PMU_BASE + PMU_PCIE0_PHY, BIT0);
+  GpioFunc (HSI1_PINCTRL + BANK_GPF0, 0, 2);                         // CLKREQ
+  GpioOut (HSI1_PINCTRL + BANK_GPF0, 1, 0);                          // PERST low
+  // phy_all_pwrdn_clear
+  SET32 (PCIE_SYSREG + 0xC, BIT12);
+  CLR32 (PCIE_PCS + 0x100, BIT6);
+  CLR32 (PCIE_PCS + 0x104, BIT7);
+  W32 (PCIE_PHY + 0x20 * 4, 0xC0);
+  W32 (PCIE_PHY + 0x57 * 4, 0x7E);
+  Log (L"clocks/isolation/pins set: PMU %08x, ELBI linkup reg %08x\n", R32 (PMU_BASE + PMU_PCIE0_PHY), R32 (PCIE_ELBI + ELBI_LINKUP));
+
+  // 4. Link
+  if (PcieTrain ()) {
+    PcieReadEndpoint ();
+  } else {
+    Log (L"No link after 5 tries. If BUCK4M didn't turn on, the chip has no power.\n");
+  }
+
+Done:
+  Log (L"=== probe done ===\n");
+  if (mLog != NULL) {
+    mLog->Close (mLog);
+  }
+  return EFI_SUCCESS;
+}

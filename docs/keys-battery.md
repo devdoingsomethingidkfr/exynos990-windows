@@ -23,8 +23,14 @@ and records the pin functions it found (`Con`).
 
 Reads the MAX77705 fuel gauge (0x36) and charger (0x69) over the HSI2C_7 pins
 (gpp1-6/7), bit-banged because Windows has no driver for Samsung's I2C controller.
-It never writes to the chip, so charging is whatever the MAX77705 does on its own
-(it charges at its default settings with the charger plugged in).
+For the battery it only reads; charging is whatever the MAX77705 does on its own.
+
+The same driver also runs the USB-C port's power role (it's the same chip): every
+500 ms it reads the USB-C controller's CC state. An OTG device (we are the power
+source) gets the 5 V boost and the D+/D- switch routed to the USB PHY; a charger,
+a PC or nothing gets buck + charging and no boost. `CcStat` (0 none, 1 charger/PC,
+2 OTG device), `ChargerMode` and `OtgOn` in `Device Parameters` show what it did, and
+`Usb*` the USB controller's registers at the last OTG attach.
 
 Windows gets: percentage (the gauge's own RepSOC), plugged in / charging, voltage,
 discharge rate, time left, cycle count, temperature.

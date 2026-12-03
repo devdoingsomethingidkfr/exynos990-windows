@@ -85,7 +85,12 @@ fi
 SHELL_EFI="$(find "$MU/Build/${DEVICE}Pkg/${TARGET}_CLANGPDB/AARCH64" -maxdepth 1 -name Shell.efi | head -n1)"
 DIAG_EFI="$(find "$MU/Build/${DEVICE}Pkg/${TARGET}_CLANGPDB/AARCH64" -maxdepth 1 -name R8sDiag.efi | head -n1)"
 TRACE_EFI="$(find "$MU/Build/${DEVICE}Pkg/${TARGET}_CLANGPDB/AARCH64" -maxdepth 1 -name R8sTrace.efi | head -n1)"
-ESP_NAME="esp-$DEVICE" "$ROOT/firmware/tools/make-esp.sh" "$SHELL_EFI" "$DIAG_EFI" "$TRACE_EFI"
+PROBE_EFI="$(find "$MU/Build/${DEVICE}Pkg/${TARGET}_CLANGPDB/AARCH64" -maxdepth 1 -name R8sProbe.efi | head -n1)"
+ESP_NAME="esp-$DEVICE" "$ROOT/firmware/tools/make-esp.sh" "$SHELL_EFI" "$DIAG_EFI" "$TRACE_EFI" "$PROBE_EFI"
 
-(cd "$ROOT/out" && sha256sum "Mu-$DEVICE.img" "Mu-$DEVICE-odin.tar.md5" "esp-$DEVICE.img.gz" | tee SHA256SUMS)
+# The Wi-Fi probe on its own too: Probe-Wifi.ps1 copies it to an ESP that predates it.
+[[ -f "$PROBE_EFI" ]] && cp "$PROBE_EFI" "$ROOT/out/R8sProbe.efi"
+SUMS=("Mu-$DEVICE.img" "Mu-$DEVICE-odin.tar.md5" "esp-$DEVICE.img.gz")
+[[ -f "$ROOT/out/R8sProbe.efi" ]] && SUMS+=(R8sProbe.efi)
+(cd "$ROOT/out" && sha256sum "${SUMS[@]}" | tee SHA256SUMS)
 echo "==> Done: $ROOT/out/Mu-$DEVICE.img, $ROOT/out/Mu-$DEVICE-odin.tar.md5"

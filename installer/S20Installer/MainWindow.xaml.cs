@@ -257,12 +257,14 @@ public partial class MainWindow : Window, IUi
 
     async void PullLogs_Click(object s, RoutedEventArgs e) => await ToolScript("Pull-Logs");
     async void PushDrivers_Click(object s, RoutedEventArgs e) => await ToolScript("Push-Drivers");
+    async void ProbeAcpm_Click(object s, RoutedEventArgs e) => await ToolScript("Probe-Wifi", "-Mode", "acpm", "-Reboot");
+    async void ProbeWifi_Click(object s, RoutedEventArgs e) => await ToolScript("Probe-Wifi", "-Mode", "wifi", "-Reboot");
 
-    async Task ToolScript(string name)
+    async Task ToolScript(string name, params string[] args)
     {
         var a = await ToolAdb();
         if (a == null) return;
-        try { await new Scripts(_log, WorkRootBox.Text.Trim(), a).RunAsync("device", name, Array.Empty<string>(), default); }
+        try { await new Scripts(_log, WorkRootBox.Text.Trim(), a).RunAsync("device", name, args, default); }
         catch (Exception ex) { _log.Error(ex.Message); }
     }
 
