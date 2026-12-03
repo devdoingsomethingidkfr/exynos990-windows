@@ -47,6 +47,29 @@
 #define SEC_REBOOT_NORMAL        0x4E
 #define SEC_REBOOT_END_OFFSET    16
 
+/*
+ * Power off, as Samsung's kernel (exynos-reboot.c) and Mu's ResetShutdown(): wait for the power
+ * key to be released, turn the PMIC's automatic restarts off (S2MPS19 RTC WTSR/SMPL, otherwise
+ * it powers back up), then drop PS_HOLD. The PMIC is only reachable through the ACPM
+ * co-processor: commands go into its IPC queue in the APM SRAM and a mailbox interrupt wakes it
+ * (Samsung's acpm_ipc.c / acpm_mfd.c; the same client as the firmware's R8sProbe.efi).
+ * Windows says restart or shut down in the system power IRP (ShutdownType); if that hasn't
+ * come by the last-chance notification, it restarts as before.
+ */
+#define PMU_PS_HOLD_CONTROL      0x030C
+#define PS_HOLD_EN               (1u << 8)
+#define ALIVE_PINCTRL            0x15850000ULL
+#define GPA2_DAT                 0x44           /* gpa2-4: power key, low = pressed */
+#define APM_MAILBOX              0x15900000ULL
+#define APM_SRAM                 0x02039000ULL
+#define APM_SRAM_SIZE            0x38000
+#define ACPM_INITDATA            0x7000
+#define ACPM_MFD_CH              2
+#define MBOX_INTGR0              0x08
+#define MBOX_INTCR1              0x20
+#define S2MPS19_RTC              0x02           /* "type" (I2C page) of the PMIC's RTC */
+#define RTC_WTSR_SMPL            0x01           /* [7] SMPL, [6] WTSR enable */
+
 typedef struct _WINLOG_HEADER {
     ULONG64 Magic;
     ULONG   Length;       /* bytes of text after the header */
@@ -86,10 +109,16 @@ EVT_WDF_IO_QUEUE_IO_READ            R8sLogRead;
 EVT_WDF_TIMER                       R8sLogTimer;
 EVT_WDF_WORKITEM                    R8sLogMirrorFile;
 EVT_WDFDEVICE_WDM_IRP_PREPROCESS    R8sLogShutdown;
+EVT_WDFDEVICE_WDM_IRP_PREPROCESS    R8sLogPower;
 KBUGCHECK_CALLBACK_ROUTINE          R8sLogBugCheck;
 
 static DEVICE_CONTEXT *gCtx;           /* for the bugcheck callback */
 static volatile ULONG *gPmu;           /* PMU registers, for the restart */
+static volatile UCHAR *gApmSram;       /* ACPM, for the power off */
+static volatile UCHAR *gApmMbox;
+static volatile UCHAR *gAlive;
+static POWER_ACTION   gShutdownType = PowerActionNone;   /* from the S5 system power IRP */
+static BOOLEAN        gS5Seen, gLastChanceDone;
 static ULONG_PTR      *gBugCheckData;  /* ntoskrnl's KiBugCheckData, if exported */
 
 /* --- raw log access (no locking; callers serialise) ------------------- */
@@ -228,6 +257,151 @@ PmuReset(void)
     KeStallExecutionProcessor(1000000);
 }
 
+/* --- ACPM IPC (polled), for the PMIC ---------------------------------- */
+
+static ULONG R32(volatile UCHAR *B, ULONG Off) { return READ_REGISTER_ULONG((volatile ULONG *)(B + Off)); }
+static void  W32(volatile UCHAR *B, ULONG Off, ULONG V) { WRITE_REGISTER_ULONG((volatile ULONG *)(B + Off), V); }
+
+/* One command on the PMIC channel; Cmd in, the answer out. FALSE on a timeout (100 ms). */
+static BOOLEAN
+AcpmSend(ULONG Cmd[4])
+{
+    volatile UCHAR *S = gApmSram;
+    ULONG Fw, Ch, Id, TxFront, TxRear, TxBase, RxFront, RxRear, RxBase, Len, Size, Front, Rear, Next, i, j, k, Got;
+    static ULONG Seq = 1;
+
+    if (S == NULL || gApmMbox == NULL) {
+        return FALSE;
+    }
+    Fw = ACPM_INITDATA;
+    if (R32(S, Fw + 24) <= ACPM_MFD_CH || R32(S, Fw + 8) >= APM_SRAM_SIZE) {
+        return FALSE;
+    }
+    Ch = R32(S, Fw + 8) + ACPM_MFD_CH * 72;                 /* struct ipc_channel */
+    Id = R32(S, Ch);
+    TxRear = R32(S, Ch + 16); TxFront = R32(S, Ch + 20); TxBase = R32(S, Ch + 24);
+    RxRear = R32(S, Ch + 40); RxFront = R32(S, Ch + 44); RxBase = R32(S, Ch + 48);
+    Len = R32(S, Ch + 52); Size = R32(S, Ch + 56);
+    if (Len == 0 || Len > 64 || Size < 16 || Size > 64 || TxBase >= APM_SRAM_SIZE || RxBase >= APM_SRAM_SIZE) {
+        return FALSE;
+    }
+
+    Front = R32(S, TxFront);
+    Next = (Front + 1) % Len;
+    for (i = 0; i < 1000 && Next == R32(S, TxRear); i++) {
+        KeStallExecutionProcessor(100);
+    }
+    if (Next == R32(S, TxRear)) {
+        return FALSE;
+    }
+    Seq = (Seq % 63) + 1;
+    Cmd[0] = (Cmd[0] & ~(0x3Fu << 16)) | (Seq << 16);
+    for (j = 0; j < Size / 4; j++) {
+        W32(S, TxBase + Size * Front + 4 * j, j < 4 ? Cmd[j] : 0);
+    }
+    W32(S, TxFront, Next);
+    W32(gApmMbox, MBOX_INTGR0, (1u << Id) << 16);
+
+    for (i = 0; i < 1000; i++) {
+        Front = R32(S, RxFront);
+        Rear = R32(S, RxRear);
+        for (j = Rear; j != Front; j = (j + 1) % Len) {
+            Got = R32(S, RxBase + Size * j);
+            if (((Got >> 16) & 0x3F) == Seq) {
+                Cmd[0] = Got;
+                Cmd[1] = R32(S, RxBase + Size * j + 4);
+                Cmd[2] = R32(S, RxBase + Size * j + 8);
+                Cmd[3] = R32(S, RxBase + Size * j + 12);
+                if (j != Rear) {
+                    for (k = 0; k < Size / 4; k++) {
+                        W32(S, RxBase + Size * j + 4 * k, R32(S, RxBase + Size * Rear + 4 * k));
+                    }
+                }
+                W32(S, RxRear, (Rear + 1) % Len);
+                W32(gApmMbox, MBOX_INTCR1, 1u << Id);
+                return TRUE;
+            }
+        }
+        KeStallExecutionProcessor(100);
+    }
+    return FALSE;
+}
+
+/* acpm_mfd: cmd[0] = reg | type << 8 | speedy channel 0 << 12; cmd[1] = func | value << 8.
+   Answer: cmd[1] [15:8] data, [31:24] error. */
+static BOOLEAN
+PmicRead(UCHAR Type, UCHAR Reg, UCHAR *Val)
+{
+    ULONG Cmd[4] = { 0 };
+
+    Cmd[0] = Reg | ((ULONG)Type << 8);
+    if (!AcpmSend(Cmd) || ((Cmd[1] >> 24) & 0xFF) != 0) {
+        return FALSE;
+    }
+    *Val = (UCHAR)(Cmd[1] >> 8);
+    return TRUE;
+}
+
+static BOOLEAN
+PmicWrite(UCHAR Type, UCHAR Reg, UCHAR Val)
+{
+    ULONG Cmd[4] = { 0 };
+
+    Cmd[0] = Reg | ((ULONG)Type << 8);
+    Cmd[1] = 1 | ((ULONG)Val << 8);
+    return AcpmSend(Cmd) && ((Cmd[1] >> 24) & 0xFF) == 0;
+}
+
+/* Power off; falls back to a restart if the phone is still running 3 s later. */
+static void
+PmuPowerOff(DEVICE_CONTEXT *Ctx)
+{
+    UCHAR v = 0, w = 0;
+    ULONG i;
+    BOOLEAN rd = FALSE, wr = FALSE;
+
+    /* A held power key would switch it straight back on (Samsung waits too). */
+    for (i = 0; gAlive != NULL && i < 50 && (R32(gAlive, GPA2_DAT) & (1u << 4)) == 0; i++) {
+        KeStallExecutionProcessor(100000);
+    }
+    rd = PmicRead(S2MPS19_RTC, RTC_WTSR_SMPL, &v);
+    if (rd) {
+        wr = PmicWrite(S2MPS19_RTC, RTC_WTSR_SMPL, (UCHAR)(v & ~0xC0));
+        (VOID)PmicRead(S2MPS19_RTC, RTC_WTSR_SMPL, &w);
+    }
+    {
+        char Line[120], *P = Line, *End = Line + sizeof(Line) - 1;
+        P = PutStr(P, End, "\r\n[r8slog] power off: PMIC WTSR/SMPL ");
+        P = PutStr(P, End, rd ? (wr ? "off (" : "write failed (") : "not reachable (");
+        P = PutHex(P, End, v, 2);
+        P = PutStr(P, End, " -> ");
+        P = PutHex(P, End, w, 2);
+        P = PutStr(P, End, "), PS_HOLD low\r\n");
+        *P = '\0';
+        AppendLine(Ctx, Line, TRUE);
+    }
+    if (gPmu != NULL) {
+        gPmu[PMU_PS_HOLD_CONTROL / 4] = gPmu[PMU_PS_HOLD_CONTROL / 4] & ~PS_HOLD_EN;
+        KeMemoryBarrier();
+    }
+    for (i = 0; i < 30; i++) {
+        KeStallExecutionProcessor(100000);
+    }
+    AppendLine(Ctx, "[r8slog] still running after PS_HOLD low: restarting instead\r\n", TRUE);
+    PmuReset();
+}
+
+static void
+FinalAction(DEVICE_CONTEXT *Ctx, const char *Why)
+{
+    AppendLine(Ctx, Why, TRUE);
+    if (gS5Seen && gShutdownType == PowerActionShutdownOff) {
+        PmuPowerOff(Ctx);
+    }
+    AppendLine(Ctx, "[r8slog] restarting through the PMU (no PSCI SYSTEM_RESET here)\r\n", TRUE);
+    PmuReset();
+}
+
 /* --- driver ------------------------------------------------------------ */
 
 NTSTATUS
@@ -268,6 +442,14 @@ R8sLogDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
+    {
+        UCHAR Minor = IRP_MN_SET_POWER;
+
+        Status = WdfDeviceInitAssignWdmIrpPreprocessCallback(DeviceInit, R8sLogPower, IRP_MJ_POWER, &Minor, 1);
+        if (!NT_SUCCESS(Status)) {
+            return Status;
+        }
+    }
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&Pnp);
     Pnp.EvtDevicePrepareHardware = R8sLogPrepareHardware;
@@ -288,6 +470,12 @@ R8sLogDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
 
         Pa.QuadPart = (LONGLONG)PMU_BASE;
         gPmu = (volatile ULONG *)MmMapIoSpaceEx(Pa, PMU_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+        Pa.QuadPart = (LONGLONG)APM_SRAM;
+        gApmSram = (volatile UCHAR *)MmMapIoSpaceEx(Pa, APM_SRAM_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+        Pa.QuadPart = (LONGLONG)APM_MAILBOX;
+        gApmMbox = (volatile UCHAR *)MmMapIoSpaceEx(Pa, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+        Pa.QuadPart = (LONGLONG)ALIVE_PINCTRL;
+        gAlive = (volatile UCHAR *)MmMapIoSpaceEx(Pa, 0x1000, PAGE_READONLY | PAGE_NOCACHE);
     }
     (VOID)IoRegisterLastChanceShutdownNotification(WdfDeviceWdmGetDeviceObject(Device));
 
@@ -555,19 +743,42 @@ R8sLogBugCheck(_In_ PVOID Buffer, _In_ ULONG Length)
 }
 
 /* Last-chance shutdown (restart or shut down): file systems are flushed, next the HAL would call
- * PSCI SYSTEM_RESET / SYSTEM_OFF, which Samsung's firmware does not have. Restart through the PMU.
- * (A shut down restarts too, for now: the PMIC power-off sequence isn't done here.) */
+ * PSCI SYSTEM_RESET / SYSTEM_OFF, which Samsung's firmware does not have. Shut down (PMIC + PS_HOLD)
+ * if the S5 power IRP said so, else restart through the PMU. */
 NTSTATUS
 R8sLogShutdown(_In_ WDFDEVICE Device, _Inout_ PIRP Irp)
 {
     DEVICE_CONTEXT *Ctx = GetContext(Device);
 
-    AppendLine(Ctx, "\r\n[r8slog] shutdown: restarting through the PMU (no PSCI SYSTEM_RESET here)\r\n", TRUE);
-    PmuReset();
+    gLastChanceDone = TRUE;
+    FinalAction(Ctx, gS5Seen ? "\r\n[r8slog] last-chance shutdown (after the S5 IRP)\r\n"
+                             : "\r\n[r8slog] last-chance shutdown (no S5 IRP yet: shut down or restart unknown)\r\n");
     Irp->IoStatus.Status = STATUS_SUCCESS;
     Irp->IoStatus.Information = 0;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
     return STATUS_SUCCESS;
+}
+
+/* System power IRPs: remember whether Windows is shutting down or restarting. */
+NTSTATUS
+R8sLogPower(_In_ WDFDEVICE Device, _Inout_ PIRP Irp)
+{
+    PIO_STACK_LOCATION Sp = IoGetCurrentIrpStackLocation(Irp);
+
+    if (Sp->Parameters.Power.Type == SystemPowerState &&
+        Sp->Parameters.Power.State.SystemState == PowerSystemShutdown) {
+        DEVICE_CONTEXT *Ctx = GetContext(Device);
+
+        gShutdownType = Sp->Parameters.Power.ShutdownType;
+        gS5Seen = TRUE;
+        AppendLine(Ctx, gShutdownType == PowerActionShutdownOff ? "\r\n[r8slog] S5 IRP: shut down\r\n"
+                                                                : "\r\n[r8slog] S5 IRP: restart\r\n", TRUE);
+        if (gLastChanceDone) {                  /* the last-chance notification came first */
+            FinalAction(Ctx, "[r8slog] S5 after last-chance\r\n");
+        }
+    }
+    IoSkipCurrentIrpStackLocation(Irp);
+    return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
 }
 
 VOID

@@ -31,7 +31,7 @@ phone is connected and refuse another phone's UEFI image.
 | Storage (UFS, read/write) | yes: `r8sufs.sys` (polled, one command at a time; fine, not fast) |
 | Touch screen | yes, as an absolute mouse. `Device Parameters\Mode` = 2 makes it a real touch screen (touch keyboard pops up); **don't use 3**: every tap arrives twice, as a mouse click and a touch. See [touch.md](touch.md) |
 | Restart | yes, through the PMU (`r8slog.sys`); Samsung's firmware has no PSCI `SYSTEM_RESET` |
-| Shut down | restarts instead (power-off not done yet) |
+| Shut down | new, untested: `r8slog.sys` turns the PMIC's auto-restart off through ACPM and drops PS_HOLD (as Samsung's kernel). If it still restarts, `Pull-Logs.ps1` shows why in r8s-winlog.txt |
 | CPU | **1 core of 8** (the others fail to start: next on the list) |
 | Graphics | firmware framebuffer, software rendering (no Mali GPU driver exists for Windows) |
 | USB, Wi-Fi, Bluetooth, sound, cameras, modem, battery | no |
