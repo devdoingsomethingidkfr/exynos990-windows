@@ -26,8 +26,8 @@ if (-not $NoUefi) {
         Invoke-PhoneShell "chown 1023:1023 /data/media/0/r8s-dualboot/Mu.img; restorecon /data/media/0/r8s-dualboot/Mu.img 2>/dev/null; true" | Out-Null
         Write-Host "  Android's copy for to-windows.sh updated"
     }
-    $uh = Invoke-PhoneShell "[ -z `"`$(head -c 65536 /dev/block/by-name/uh | tr -d '\000')`" ] && echo erased || echo kept"
-    if ($uh -eq "erased") {
+    $uh = (Invoke-PhoneShell "head -c 65536 /dev/block/by-name/uh | tr -d '\000' | wc -c").Trim()
+    if ($uh -eq "0") {
         # uh erased: Windows starts next, so the new UEFI goes into boot now.
         & "$PSScriptRoot\Switch-Os.ps1" -To windows -NoReboot
     } else {
