@@ -25,6 +25,7 @@
 param(
     [ValidateSet(6, 8)][int]$Cores = 8,
     [switch]$Keep,
+    [switch]$Real,      # also give the MADT the cores' own MPIDR values (topology test)
     [switch]$Clear,
     [switch]$Reboot
 )
@@ -38,7 +39,7 @@ try {
         Invoke-PhoneShell "rm -f /tmp/esp/r8s-cores.cfg" | Out-Null
         Write-Host "Cleared: the UEFI uses its built-in default (6 cores)." -ForegroundColor Green
     } else {
-        $text = "$Cores" + $(if ($Keep) { "" } else { " once" })
+        $text = "$Cores" + $(if ($Real) { " real" } else { "" }) + $(if ($Keep) { "" } else { " once" })
         $local = Join-Path $env:TEMP "r8s-cores.cfg"
         [IO.File]::WriteAllText($local, "$text`r`n", [Text.Encoding]::ASCII)
         Invoke-Adb push $local /tmp/esp/r8s-cores.cfg | Out-Null
