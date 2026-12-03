@@ -47,3 +47,8 @@ Next try: `8 real once` also gives the MADT the cores' own MPIDR values (the MAD
 numbers them 0x0-0x5, 0x100, 0x101; the cores read 0x81000n00 and 0x8101nn00), in case
 Windows trips over the topology rather than the features. ID registers can't be
 changed from EL1; presenting a common feature set would need code at EL2.
+
+`8 real once` (2026-12-03): the MADT got the real MPIDRs, same 0x3E at once. So it isn't
+the topology: Windows rejects the M5 cores' feature set. The ID registers can only be
+changed at EL2, and on this phone every core reaches UEFI and Windows in EL1 with
+Samsung's firmware above it, so the M5 cores stay unused: Windows gets 6 cores.
