@@ -20,6 +20,10 @@ for %%c in (r8s\drivers\*.cer) do (
   certutil -f -addstore TrustedPublisher "%%c" >nul
 )
 pnputil /add-driver "r8s\drivers\*.inf" /subdirs /install
+if exist "r8s\dualboot\Restart-To-Android.ps1" if exist "%SystemDrive%\r8s\dualboot" (
+  copy /y "r8s\dualboot\Restart-To-Android.ps1" "%SystemDrive%\r8s\dualboot\" >nul
+  echo Updated the "Restart to Android" script.
+)
 echo.
 echo Done. Restart Windows (Start, Power, Restart) to use the new drivers.
 pause
@@ -33,6 +37,11 @@ try {
     Invoke-Adb push $Drivers /tmp/esp/r8s/ | Out-Null
     Invoke-PhoneShell "[ -d /tmp/esp/r8s/drivers ] || mv /tmp/esp/r8s/$(Split-Path $Drivers -Leaf) /tmp/esp/r8s/drivers; true" | Out-Null
     Invoke-Adb push $tmp /tmp/esp/r8s-install-drivers.cmd | Out-Null
+    $rta = Join-Path $PSScriptRoot "dualboot\Restart-To-Android.ps1"
+    if (Test-Path $rta) {
+        Invoke-PhoneShell "mkdir -p /tmp/esp/r8s/dualboot" | Out-Null
+        Invoke-Adb push $rta /tmp/esp/r8s/dualboot/Restart-To-Android.ps1 | Out-Null
+    }
     Write-Host (Invoke-PhoneShell "ls -R /tmp/esp/r8s | head -30; ls -l /tmp/esp/r8s-install-drivers.cmd")
 } finally {
     Invoke-PhoneShell "sync; umount /tmp/esp" | Out-Null
