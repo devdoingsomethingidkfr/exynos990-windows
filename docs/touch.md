@@ -17,13 +17,14 @@ read when the device starts (restart after changing it):
 
 | Mode | Windows sees | Notes |
 |---|---|---|
-| 1 (default) | an absolute mouse: a finger moves the pointer, touching = left button | needed in WinPE, which has no touch input |
-| 2 | a 10-finger HID touch screen | full Windows: touch keyboard pops up in text boxes, gestures |
+| 1 (default in WinPE) | an absolute mouse: a finger moves the pointer, touching = left button | needed in WinPE, which has no touch input |
+| 2 (default in Windows) | a 10-finger HID touch screen | full Windows: touch keyboard pops up in text boxes, gestures |
 | 3 | both | **don't**: each tap is delivered twice (mouse click + touch), so double-clicks everywhere |
 
 Out of mode 3 without a keyboard: Registry Editor (Start → Windows Tools) opens keys with a
 tap (the doubled tap is a double-click), and typing any digit other than 1–3 into `Mode`
-(e.g. `00`) falls back to mode 1 after a restart.
+(e.g. `00`) falls back to the default after a restart. Without a `Mode` value the driver
+picks 2 in Windows and 1 in WinPE (it looks for the `Control\MiniNT` key).
 
 ## Samsung LSI S6SY79A (S20 / S20+ / S20 Ultra)
 

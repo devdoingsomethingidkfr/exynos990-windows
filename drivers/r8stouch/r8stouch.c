@@ -113,8 +113,8 @@
 #define REPORTID_MOUSE      3
 
 /* Device Parameters\Mode: what the panel shows up as. */
-#define MODE_MOUSE          1               /* one finger = an absolute mouse, touching = left button (default) */
-#define MODE_TOUCH          2               /* a 10-finger HID touch screen */
+#define MODE_MOUSE          1               /* one finger = an absolute mouse, touching = left button (default in WinPE) */
+#define MODE_TOUCH          2               /* a 10-finger HID touch screen (default in Windows) */
 #define MODE_BOTH           3
 #define HID_MAX_X           32767
 
@@ -318,6 +318,23 @@ GpioSet(volatile UCHAR *Bank, ULONG Pin, ULONG Value)
 {
     Update(Bank, GPIO_DAT, 1u << Pin, (Value ? 1u : 0u) << Pin);
     GpioFunc(Bank, Pin, FUNC_OUTPUT);
+}
+
+/* WinPE: HKLM\SYSTEM\CurrentControlSet\Control\MiniNT exists. */
+static BOOLEAN
+IsWinPe(VOID)
+{
+    UNICODE_STRING path;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE h;
+
+    RtlInitUnicodeString(&path, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\MiniNT");
+    InitializeObjectAttributes(&oa, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (NT_SUCCESS(ZwOpenKey(&h, KEY_READ, &oa))) {
+        ZwClose(h);
+        return TRUE;
+    }
+    return FALSE;
 }
 
 static VOID
@@ -952,7 +969,7 @@ EvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
     ctx->Gpm21 = ctx->Cmgp + BANK_GPM21;
     ctx->ResX = 1080;
     ctx->ResY = 2400;
-    ctx->Mode = MODE_MOUSE;
+    ctx->Mode = IsWinPe() ? MODE_MOUSE : MODE_TOUCH;   /* WinPE has no touch input; Windows wants a touch screen */
     ctx->Chip = CHIP_ZINITIX;
     {
         WDFKEY key;
