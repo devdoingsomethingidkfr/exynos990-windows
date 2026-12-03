@@ -251,13 +251,13 @@ public static class R8sJobs {
     static int next, running;
     static readonly object startLock = new object();
 
-    static uint[,] T;
-    static void InitCrc() {
-        if (T != null) return;
+    static readonly uint[,] T = MakeTable();
+    static void InitCrc() { }
+    static uint[,] MakeTable() {
         uint[,] t = new uint[8, 256];
         for (uint i = 0; i < 256; i++) { uint c = i; for (int k = 0; k < 8; k++) c = ((c & 1) != 0) ? 0xEDB88320u ^ (c >> 1) : c >> 1; t[0, i] = c; }
         for (int i = 0; i < 256; i++) for (int s = 1; s < 8; s++) t[s, i] = (t[s - 1, i] >> 8) ^ t[0, t[s - 1, i] & 255];
-        T = t;
+        return t;
     }
     public static uint Crc(byte[] b, int n) {
         uint c = 0xFFFFFFFFu; int i = 0;
