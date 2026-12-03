@@ -15,6 +15,10 @@ little of their device code carries over directly.
 >
 > **Install guide: [docs/install.md](docs/install.md).** Firmware and drivers: **Releases**.
 
+## Installer app
+
+A Windows app does the whole install (backup, TWRP, UEFI, partitions, Windows) and puts Android back with one button: see [docs/installer.md](docs/installer.md). Untested on hardware.
+
 ## Phones
 
 | Phone | Model | Codename | Panel | Touch controller | Status |
