@@ -46,3 +46,12 @@ Capacity in mAh needs the sense resistor, which Samsung's driver calls
 `fg_resistor`: 2 on the S20 FE / S20 / S20+, 5 on the S20 Ultra. The driver guesses
 from the gauge's DesignCap register; set `FgResistor` (DWORD) to force it. The
 percentage does not depend on it.
+
+### Hubs and OTG devices not detected (2026-12-03)
+
+On the S20 FE a charger attached (CcStat 1) but a USB-C hub never did (CcStat 0, no 5 V),
+while the same hub worked in TWRP. At start the driver now reads the CCIC's CC settings
+(registry UsbcCcCtrl1/2/3, UsbcCtrlReg3; 0x100 = no answer) and does what Samsung's
+max77705_usbc probe does: clears the lock-error bit (CTRLREG3 bit 1) and makes sure
+CCCTRL1 has CCSrcSnk | CCSnkSrc | CCDetEn (0x19, dual role). UsbcFixed: bit 0 = lock error
+cleared, bit 1 = CCCTRL1 written. UsbcFix = 0 (DWORD) turns this off.

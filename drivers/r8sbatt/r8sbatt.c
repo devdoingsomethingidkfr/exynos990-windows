@@ -79,6 +79,16 @@
 #define USBC_OP_END     0x41
 #define USBC_OP_READ    0x51
 #define OP_CTRL1_W      0x06
+#define OP_CCCTRL1_R    0x0B
+#define OP_CCCTRL1_W    0x0C
+#define OP_CCCTRL2_R    0x0D
+#define OP_CCCTRL3_R    0x0F
+#define OP_CTRLREG3_R   0x1C
+#define OP_CTRLREG3_W   0x1D
+#define CCCTRL1_DRP     0x19            /* CCSrcSnk | CCSnkSrc | CCDetEn: Samsung's default (max77705_usbc probe) */
+#define CTRLREG3_LOCKERR 0x02           /* lock error enable: with it the CC lines stay open after an error */
+#define USBC_STATUS1    0x06
+#define USBC_CC_STATUS1 0x0B
 #define MUIC_COM_USB    0x09
 #define CC_NONE         0
 #define CC_SINK         1
@@ -619,6 +629,91 @@ UsbcSetMode(PDEVICE_CONTEXT Ctx, BOOLEAN Otg)
     return want;
 }
 
+/* One CCIC mailbox command: opcode + data in, the first answer byte (after the echoed
+   opcode) out. FALSE if the I2C failed or no answer came within 500 ms. */
+static BOOLEAN
+UsbcOpcode(PDEVICE_CONTEXT Ctx, UCHAR Op, const UCHAR *Data, ULONG Len, UCHAR *Answer)
+{
+    UCHAR cmd[4], v = 0;
+    USHORT res = 0;
+    ULONG i;
+
+    if (Len > 3) {
+        return FALSE;
+    }
+    cmd[0] = Op;
+    for (i = 0; i < Len; i++) {
+        cmd[1 + i] = Data[i];
+    }
+    (VOID)ReadByteReg(Ctx, USBC_ADDR, USBC_UIC_INT, &v);           /* clear a stale APCmdRes */
+    if (!WriteRegs(Ctx, USBC_ADDR, USBC_OP_WRITE, cmd, 1 + Len) || !WriteReg(Ctx, USBC_ADDR, USBC_OP_END, 0)) {
+        return FALSE;
+    }
+    for (i = 0; i < 100; i++) {
+        KeStallExecutionProcessor(5000);
+        if (ReadByteReg(Ctx, USBC_ADDR, USBC_UIC_INT, &v) && (v & 0x80)) {
+            break;
+        }
+    }
+    if (i == 100 || !ReadWord(Ctx, USBC_ADDR, USBC_OP_READ, &res) || (UCHAR)res != Op) {
+        return FALSE;
+    }
+    if (Answer != NULL) {
+        *Answer = (UCHAR)(res >> 8);
+    }
+    return TRUE;
+}
+
+/*
+ * Once at start: what the CCIC's CC logic is set to, and Samsung's own start-up fix-ups.
+ * Seen on the S20 FE in Windows: a charger attaches (CCStat 1) but a hub never does
+ * (CCStat stays 0, so the 5 V boost never comes on), while the same hub works in TWRP,
+ * where Samsung's max77705_usbc driver has run its probe. That probe clears the "lock
+ * error" bit (CTRLREG3 bit 1, set when the CC lines were forced open, e.g. by the last
+ * shutdown) and assumes CCCTRL1 = CCSrcSnk | CCSnkSrc | CCDetEn (dual role). Registry:
+ * UsbcCcCtrl1/2/3, UsbcCtrlReg3 as found (0x100 = no answer), UsbcFixed (bit 0 lock error
+ * cleared, bit 1 CCCTRL1 written), UsbcStatus1, UsbcCcStatus1. UsbcFix = 0 skips the
+ * fix-ups.
+ */
+static VOID
+UsbcSetup(PDEVICE_CONTEXT Ctx, BOOLEAN Fix)
+{
+    UCHAR c1 = 0, c2 = 0, c3 = 0, r3 = 0, v = 0, d;
+    BOOLEAN ok1, ok2, ok3, okr;
+    ULONG fixed = 0;
+
+    ok1 = UsbcOpcode(Ctx, OP_CCCTRL1_R, NULL, 0, &c1);
+    ok2 = UsbcOpcode(Ctx, OP_CCCTRL2_R, NULL, 0, &c2);
+    ok3 = UsbcOpcode(Ctx, OP_CCCTRL3_R, NULL, 0, &c3);
+    okr = UsbcOpcode(Ctx, OP_CTRLREG3_R, NULL, 0, &r3);
+    SetValue(Ctx, L"UsbcCcCtrl1", ok1 ? c1 : 0x100);
+    SetValue(Ctx, L"UsbcCcCtrl2", ok2 ? c2 : 0x100);
+    SetValue(Ctx, L"UsbcCcCtrl3", ok3 ? c3 : 0x100);
+    SetValue(Ctx, L"UsbcCtrlReg3", okr ? r3 : 0x100);
+
+    if (Fix) {
+        if (okr && (r3 & CTRLREG3_LOCKERR)) {
+            d = (UCHAR)(r3 & ~CTRLREG3_LOCKERR);
+            if (UsbcOpcode(Ctx, OP_CTRLREG3_W, &d, 1, NULL)) {
+                fixed |= 1;
+            }
+        }
+        if (ok1 && (c1 & CCCTRL1_DRP) != CCCTRL1_DRP) {
+            d = (UCHAR)(c1 | CCCTRL1_DRP);
+            if (UsbcOpcode(Ctx, OP_CCCTRL1_W, &d, 1, NULL)) {
+                fixed |= 2;
+            }
+        }
+    }
+    SetValue(Ctx, L"UsbcFixed", fixed);
+    if (ReadByteReg(Ctx, USBC_ADDR, USBC_STATUS1, &v)) {
+        SetValue(Ctx, L"UsbcStatus1", v);
+    }
+    if (ReadByteReg(Ctx, USBC_ADDR, USBC_CC_STATUS1, &v)) {
+        SetValue(Ctx, L"UsbcCcStatus1", v);
+    }
+}
+
 /* Every tick: follow the USB-C attach state. Lock held. */
 static VOID
 UsbcPoll(PDEVICE_CONTEXT Ctx)
@@ -757,6 +852,14 @@ EvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
     SetValue(ctx, L"Found", ctx->Found ? ctx->PinScl : 0);   /* 0 = no answer, else the SCL pin */
     ctx->CcStat = 0xFF;
     if (ctx->Found) {
+        ULONG fix = 1;
+
+        if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+            RtlInitUnicodeString(&name, L"UsbcFix");
+            (VOID)WdfRegistryQueryULong(key, &name, &fix);
+            WdfRegistryClose(key);
+        }
+        UsbcSetup(ctx, fix != 0);
         UsbcPoll(ctx);                  /* fixes the mode UEFI left (its boost is unconditional) */
     }
     DumpUsb(ctx);
