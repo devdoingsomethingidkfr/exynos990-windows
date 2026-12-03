@@ -214,6 +214,33 @@ typedef struct {
 } ACPM_CH;
 
 STATIC ACPM_CH  mCh;
+
+STATIC
+BOOLEAN
+SramOk (
+  IN UINT32  Offset
+  )
+{
+  return (Offset + 4 <= APM_SRAM_SIZE) && ((Offset & 3) == 0);
+}
+
+// The word at an SRAM offset as text, or "@<offset>?" when the offset isn't in the SRAM.
+STATIC
+CONST CHAR16 *
+SramVal (
+  IN UINT32  Offset,
+  IN UINTN   Slot
+  )
+{
+  STATIC CHAR16  Buf[4][24];
+
+  if (SramOk (Offset)) {
+    UnicodeSPrint (Buf[Slot], sizeof (Buf[Slot]), L"%d", MmioRead32 (APM_SRAM + Offset));
+  } else {
+    UnicodeSPrint (Buf[Slot], sizeof (Buf[Slot]), L"@%x?", Offset);
+  }
+  return Buf[Slot];
+}
 STATIC UINT32   mSeq = 1;
 
 STATIC
@@ -234,17 +261,29 @@ AcpmInit (
     return FALSE;
   }
 
-  for (i = 0; i < IpcApMax; i++) {
+  //
+  // Each channel's queue pointers are offsets into the SRAM. Not every channel's are (a
+  // first run hung reading channel 3's: an offset outside the SRAM, a bus abort), so
+  // every offset is checked before it is read.
+  //
+  for (i = 0; (i < IpcApMax) && (IpcChannels + (i + 1) * 72 <= APM_SRAM_SIZE); i++) {
     Base = APM_SRAM + IpcChannels + i * 72;        // struct ipc_channel
     Log (
-      L"  ch%-2d id %2d type %d owner %d poll %d  q %d x %d B  to-APM front %d rear %d  from-APM front %d rear %d\n",
+      L"  ch%-2d id %2d type %d owner %d poll %d  q %d x %d B  to-APM front %s rear %s  from-APM front %s rear %s\n",
       i, R32 (Base), R32 (Base + 12), R32 (Base + 8), R32 (Base + 68), R32 (Base + 52), R32 (Base + 56),
-      R32 (APM_SRAM + R32 (Base + 20)), R32 (APM_SRAM + R32 (Base + 16)),
-      R32 (APM_SRAM + R32 (Base + 44)), R32 (APM_SRAM + R32 (Base + 40))
+      SramVal (R32 (Base + 20), 0), SramVal (R32 (Base + 16), 1),
+      SramVal (R32 (Base + 44), 2), SramVal (R32 (Base + 40), 3)
       );
   }
 
   Base        = APM_SRAM + IpcChannels + ACPM_MFD_CH * 72;
+  for (i = 16; i <= 48; i += 4) {
+    if ((i != 28) && (i != 32) && (i != 36) && !SramOk (R32 (Base + i))) {
+      Log (L"  PMIC channel %d: queue offset +%d = 0x%x is outside the SRAM: no IPC.\n", ACPM_MFD_CH, i, R32 (Base + i));
+      return FALSE;
+    }
+  }
+
   mCh.Id      = R32 (Base);
   mCh.Type    = R32 (Base + 12);
   mCh.Poll    = R32 (Base + 68);
