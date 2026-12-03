@@ -262,18 +262,24 @@ AcpmInit (
   }
 
   //
-  // Each channel's queue pointers are offsets into the SRAM. Not every channel's are (a
-  // first run hung reading channel 3's: an offset outside the SRAM, a bus abort), so
-  // every offset is checked before it is read.
+  // The channel table itself reads fine, but a channel's queues can sit in a part of the
+  // SRAM the AP may not read (two runs on the S20 FE hung on channel 3, even with its
+  // offsets inside the SRAM). So for every channel only the table entry is logged (the
+  // offsets, nothing read through them); the queues are read for the PMIC channel only.
   //
   for (i = 0; (i < IpcApMax) && (IpcChannels + (i + 1) * 72 <= APM_SRAM_SIZE); i++) {
     Base = APM_SRAM + IpcChannels + i * 72;        // struct ipc_channel
     Log (
-      L"  ch%-2d id %2d type %d owner %d poll %d  q %d x %d B  to-APM front %s rear %s  from-APM front %s rear %s\n",
+      L"  ch%-2d id %2d type %d owner %d poll %d  q %d x %d B  to-APM rear/front/base @%x @%x @%x  from-APM @%x @%x @%x\n",
       i, R32 (Base), R32 (Base + 12), R32 (Base + 8), R32 (Base + 68), R32 (Base + 52), R32 (Base + 56),
-      SramVal (R32 (Base + 20), 0), SramVal (R32 (Base + 16), 1),
-      SramVal (R32 (Base + 44), 2), SramVal (R32 (Base + 40), 3)
+      R32 (Base + 16), R32 (Base + 20), R32 (Base + 24), R32 (Base + 40), R32 (Base + 44), R32 (Base + 48)
       );
+  }
+
+  Base = APM_SRAM + IpcChannels + ACPM_MFD_CH * 72;
+  if (SramOk (R32 (Base + 16)) && SramOk (R32 (Base + 20)) && SramOk (R32 (Base + 40)) && SramOk (R32 (Base + 44))) {
+    Log (L"  PMIC ch%d: to-APM front %s rear %s  from-APM front %s rear %s\n", ACPM_MFD_CH,
+      SramVal (R32 (Base + 20), 0), SramVal (R32 (Base + 16), 1), SramVal (R32 (Base + 44), 2), SramVal (R32 (Base + 40), 3));
   }
 
   Base        = APM_SRAM + IpcChannels + ACPM_MFD_CH * 72;
