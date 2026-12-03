@@ -151,13 +151,15 @@ foreach ($p in $parts) {
         $file = if ($count -eq 1) { "$($p.Name).r8s" } else { "$($p.Name).$k.r8s" }
         $pp += [pscustomobject]@{ File = $file; Start = $start; Len = $len }
     }
+    # (TWRP's adbd has no separate stderr for exec-out: anything the helper prints there would land
+    # in the data stream, so it goes to /dev/null; a helper failure shows as a cut-off stream.)
     # Resume whole partitions only: parts of one partition saved on both sides of an Android
     # boot (the phone may have been started in between) would not fit together.
     $all = @($pp | Where-Object { $done.ContainsKey($_.File) -and [int64]$done[$_.File].Start -eq $_.Start -and [int64]$done[$_.File].Length -eq $_.Len })
     if ($all.Count -eq $pp.Count) { foreach ($x in $pp) { $kept += $done[$x.File] }; continue }
     if ($all.Count -gt 0) { Write-Host "  $($p.Name): only $($all.Count) of $($pp.Count) parts were saved last time; saving it again from the start" }
     foreach ($x in $pp) {
-        $jobs += New-R8sJob $x.File "dump" "/tmp/r8s-sparse dump $($p.Node) $ChunkKB $($x.Start) $($x.Len)" (Join-Path $dest $x.File) $x.Start $x.Len
+        $jobs += New-R8sJob $x.File "dump" "/tmp/r8s-sparse dump $($p.Node) $ChunkKB $($x.Start) $($x.Len) 2>/dev/null" (Join-Path $dest $x.File) $x.Start $x.Len
     }
 }
 $jobs = @($jobs | Sort-Object Length -Descending)

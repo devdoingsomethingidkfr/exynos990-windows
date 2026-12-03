@@ -208,11 +208,11 @@ foreach ($p in @($todo | Where-Object { $_.Format -ne "gzip" })) {
     $node = $now[$p.Name].Node
     if ($p.Format -eq "r8s2") {
         foreach ($c in $p.Pieces) {
-            $send  += New-R8sJob "$($p.Name)@$($c.Start)" "send" "/tmp/r8s-sparse restore $node" (Join-Path $BackupDir $c.File) ([int64]$c.Start) ([int64]$c.Length)
+            $send  += New-R8sJob "$($p.Name)@$($c.Start)" "send" "/tmp/r8s-sparse restore $node 2>&1" (Join-Path $BackupDir $c.File) ([int64]$c.Start) ([int64]$c.Length)
             $check += [pscustomobject]@{ Name = "$($p.Name)@$($c.Start)"; Want = $c.Digest; Cmd = "/tmp/r8s-sparse digest $node $($p.ChunkKB) $($c.Start) $($c.Length)"; Length = [int64]$c.Length }
         }
     } else {
-        $send  += New-R8sJob $p.Name "send" "/tmp/r8s-sparse restore $node" (Join-Path $BackupDir $p.File) 0 ([int64]$p.Size)
+        $send  += New-R8sJob $p.Name "send" "/tmp/r8s-sparse restore $node 2>&1" (Join-Path $BackupDir $p.File) 0 ([int64]$p.Size)
         $check += [pscustomobject]@{ Name = $p.Name; Want = $p.Digest; Cmd = "/tmp/r8s-sparse digest $node"; Length = [int64]$p.Size }
     }
 }
@@ -222,8 +222,9 @@ Write-Host ("Writing {0} parts ({1}), {2} at a time..." -f $send.Count, (Format-
 $null = Invoke-R8sJobs $send $Parallel "Restoring" $bytes
 foreach ($j in $send) {
     $want = ($check | Where-Object Name -eq $j.Name).Want
-    if ($j.Stderr -notmatch 'restored chunks \d+ digest ([0-9a-f]{16})' -or $Matches[1] -ne $want) {
-        throw "$($j.Name): restore failed on the phone: $($j.Stderr)"
+    $said = "$($j.Stdout) $($j.Stderr)"        # TWRP's adbd may mix the helper's stderr into stdout
+    if ($said -notmatch 'restored chunks \d+ digest ([0-9a-f]{16})' -or $Matches[1] -ne $want) {
+        throw "$($j.Name): restore failed on the phone: $said"
     }
 }
 if (-not $NoVerify) {
