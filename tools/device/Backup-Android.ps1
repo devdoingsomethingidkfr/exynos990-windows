@@ -4,29 +4,34 @@
   so Restore-Android.ps1 can put it back exactly as it was. Phone in TWRP.
 
 .DESCRIPTION
-  Saves every partition the phone exposes by name as a raw image, gzip-
-  compressed on the phone and streamed over USB to D:\woa\backups\android-*:
+  Saves every partition the phone exposes by name, streamed over USB to
+  D:\woa\backups\android-*:
   boot (with root/KernelSU/Magisk), super (system/vendor/product), userdata
   (apps, settings, /data/adb modules such as Play Integrity fixes, your
   files), metadata (the encryption metadata userdata needs), uh, recovery,
   dtbo, vbmeta, EFS and the rest. It also saves the partition table of every
   UFS LUN.
 
-  Each image is hashed on the phone while it is read, and then decompressed
-  and hashed again on the PC, so a finished backup is known to be bit-exact.
+  Only the 64 KiB blocks that hold data are sent, each with a CRC-32 made on
+  the phone (with the CPU's CRC instructions) and checked on the PC as it
+  arrives, plus a digest of the whole partition: a finished backup is known
+  to be bit-exact. Partitions over 4 GiB go as several 4 GiB parts, and 4
+  parts travel at once (-Parallel): adb multiplexes them over the one USB
+  link, which a single stream can't fill.
 
   userdata is saved raw, still encrypted. That is what keeps everything
   intact, but it also means:
     - it only restores to THIS phone (the keys live in its security chip);
     - you can't open single files from it. Copy photos etc. separately.
 
-  Partitions of 1 GB and more (super, userdata) are copied sparsely: the
-  helper bin/r8s-sparse trims /data's free space first, then sends only the
-  1 MiB blocks that hold data, each with a checksum.
+  The helper bin/r8s-sparse trims /data's free space first, so the free
+  space of userdata reads as zeros and isn't sent.
 #>
 param(
     [string]$OutDir = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\backups",
-    [switch]$SkipPcVerify,
+    [switch]$SkipPcVerify,      # kept for old command lines: the check now runs during the copy
+    [int]$Parallel = 4,
+    [int]$ChunkKB = 64,
     [switch]$Force,
     [switch]$Fresh      # don't resume an unfinished backup; start a new folder
 )
@@ -36,7 +41,7 @@ param(
 $bl = Assert-R8sInRecovery
 if ($OutDir -match '^[Cc]:' -and -not $env:WOA_ROOT) { throw "Refusing to write a multi-GB backup to C:. Use D:\woa\backups." }
 
-$missing = Invoke-PhoneShell "for t in gzip mkfifo sha256sum tee dd blockdev; do command -v `$t >/dev/null 2>&1 || echo `$t; done"
+$missing = Invoke-PhoneShell "for t in dd blockdev readlink; do command -v `$t >/dev/null 2>&1 || echo `$t; done"
 if ($missing) { throw "TWRP is missing: $($missing -replace "`n", ', '). This TWRP build can't run the backup." }
 
 # Resume the newest unfinished backup of this bootloader unless -Fresh.
@@ -50,10 +55,11 @@ if (-not $Fresh) {
 if ($dest) {
     $list = Get-Content (Join-Path $dest "progress.json") -Raw | ConvertFrom-Json   # PS 5.1: assign first, so the array enumerates
     foreach ($r in $list) {
+        if ($null -eq $r.Start) { continue }          # progress of the old (gzip) format: redo
         $f = Join-Path $dest $r.File
-        if ((Test-Path $f) -and (Get-Item $f).Length -eq [int64]$r.GzBytes) { $done[$r.Name] = $r }
+        if ((Test-Path $f) -and (Get-Item $f).Length -eq [int64]$r.Bytes) { $done[$r.File] = $r }
     }
-    Write-Host "Resuming $dest ($($done.Count) partitions already done and checked)." -ForegroundColor Cyan
+    Write-Host "Resuming $dest ($($done.Count) parts already done and checked)." -ForegroundColor Cyan
 } else {
     $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
     $dest = Join-Path $OutDir "android-$bl-$stamp"
@@ -102,8 +108,8 @@ foreach ($n in $skipped) {
 if (-not ($parts | Where-Object Name -eq "userdata")) {
     if (-not $Force) { throw "No 'userdata' partition. If the phone is still partitioned for Windows (esp/win), Android isn't installed. Use -Force to back up anyway." }
 }
-$rawTotal = ($parts | Where-Object { -not $done.ContainsKey($_.Name) } | Measure-Object Size -Sum).Sum
-$userdataSize = ($parts | Where-Object { $_.Name -eq "userdata" -and -not $done.ContainsKey($_.Name) } | Select-Object -First 1).Size
+$rawTotal = ($parts | Measure-Object Size -Sum).Sum
+$userdataSize = ($parts | Where-Object { $_.Name -eq "userdata" } | Select-Object -First 1).Size
 $estimate = $rawTotal - $userdataSize + [math]::Max($dataUsedKB * 1KB, 0) + 2GB
 $drive = Get-PSDrive -Name ($dest.Substring(0, 1))
 Write-Host ("{0} partitions, {1} raw. Expected backup size: about {2} or less. Free on {3}: {4}" -f `
@@ -130,96 +136,80 @@ foreach ($lun in "sda","sdb","sdc","sdd","sde","sdf","sdg","sdh") {
 }
 
 # ---- partitions ------------------------------------------------------------
-$results = @()
-$swAll = [Diagnostics.Stopwatch]::StartNew()
-$i = 0
+# One job per partition, or per 4 GiB part of a big one. Biggest first, so the long ones
+# start early and the small ones fill the gaps.
+$PartBytes = 4GB
+$jobs = @()
+$kept = @()
 foreach ($p in $parts) {
-    $i++
-    if ($done.ContainsKey($p.Name) -and [int64]$done[$p.Name].Size -eq $p.Size) {
-        Write-Host ("[{0}/{1}] {2}: already done" -f $i, $parts.Count, $p.Name)
-        $results += $done[$p.Name]
-        continue
-    }
     foreach ($old in "$($p.Name).img.gz", "$($p.Name).sparse") { Remove-Item (Join-Path $dest $old) -ErrorAction SilentlyContinue }
-    $sparse = $p.Size -ge 1GB
-    if ($sparse) {
-        # Big partitions: copy only the 1 MiB blocks that hold data.
-        Write-Host ("[{0}/{1}] {2} ({3}): scanning for blocks that hold data..." -f $i, $parts.Count, $p.Name, (Format-Size $p.Size))
-        $scan = (Invoke-PhoneShell "/tmp/r8s-sparse digest $($p.Node)") -split "\s+"
-        $nz = [int64]$scan[1]
-        Write-Host ("    {0} holds data; only that is copied." -f (Format-Size $nz))
-        if ($p.Name -eq "userdata" -and $dataUsedKB -gt 0 -and $nz -gt (3 * $dataUsedKB * 1KB + 4GB)) {
-            Write-Warning ("userdata has {0} of non-empty blocks but only {1} of files: the trim didn't reach the storage." -f (Format-Size $nz), (Format-Size ($dataUsedKB * 1KB)))
-            Write-Host "To shrink it: boot ArtisanROM, run 'adb shell', then 'su', then 'sm fstrim', wait a minute,"
-            Write-Host "boot back to TWRP and run this script again (it continues where it stopped)."
-            if ($env:WOA_YES -ne "1" -and (Read-Host "Or type YES to copy all $(Format-Size $nz) now") -ne "YES") { throw "Stopped before copying userdata." }
+    $count = [int][math]::Ceiling($p.Size / $PartBytes)
+    for ($k = 0; $k -lt $count; $k++) {
+        $start = [int64]$k * $PartBytes
+        $len = [math]::Min($PartBytes, $p.Size - $start)
+        $file = if ($count -eq 1) { "$($p.Name).r8s" } else { "$($p.Name).$k.r8s" }
+        if ($done.ContainsKey($file) -and [int64]$done[$file].Start -eq $start -and [int64]$done[$file].Length -eq $len) {
+            $kept += $done[$file]; continue
         }
-        $file = "$($p.Name).sparse"
-        $out = Join-Path $dest $file
-        $t = Receive-AdbStream "/tmp/r8s-sparse dump $($p.Node) 2>/tmp/r8s_err" $out "Backing up $($p.Name)"
-    } else {
-        $file = "$($p.Name).img.gz"
-        $out = Join-Path $dest $file
-        Write-Host ("[{0}/{1}] {2} ({3})" -f $i, $parts.Count, $p.Name, (Format-Size $p.Size))
-        $cmd = "rm -f /tmp/r8s_f /tmp/r8s_sha /tmp/r8s_dd; mkfifo /tmp/r8s_f; " +
-               "(sha256sum < /tmp/r8s_f > /tmp/r8s_sha) & " +
-               "dd if=$($p.Node) bs=4194304 2>/tmp/r8s_dd | tee /tmp/r8s_f | gzip -1 -c; wait"
-        $t = Receive-AdbStream $cmd $out "Backing up $($p.Name)"
+        $jobs += New-R8sJob $file "dump" "/tmp/r8s-sparse dump $($p.Node) $ChunkKB $start $len" (Join-Path $dest $file) $start $len
     }
-    if ((Invoke-AdbRaw @("get-state")).Out -ne "recovery") {
-        Remove-Item $out -ErrorAction SilentlyContinue
-        throw ("The phone disconnected while saving $($p.Name). Nothing on the phone was changed. " +
-               "Plug it back in, boot TWRP, and run .\Backup-Android.ps1 again: it continues from $($p.Name).")
-    }
+}
+$jobs = @($jobs | Sort-Object Length -Descending)
+Write-Host ("{0} parts to copy ({1} already done), {2} at a time." -f $jobs.Count, $kept.Count, $Parallel)
+Write-Host ("Phone CRC: {0}" -f (Invoke-PhoneShell "/tmp/r8s-sparse crc"))
 
-    $gzBytes = (Get-Item $out).Length
-    $verified = $false
-    $phoneSha = $null; $digest = $null
-    if ($sparse) {
-        $err = Invoke-PhoneShell "cat /tmp/r8s_err; rm -f /tmp/r8s_err"
-        if ($err -notmatch 'digest ([0-9a-f]{16})') { throw "$($p.Name): the helper failed on the phone: $err" }
-        $digest = $Matches[1]
-        if ($digest -ne $scan[2]) { throw "$($p.Name) changed between the scan and the copy. Run the script again." }
-        if (-not $SkipPcVerify) {
-            Write-Host "    checking the file on the PC..."
-            try { $chk = [R8sSparse]::Verify($out) } catch { throw "$($p.Name): $($_.Exception.GetBaseException().Message) Run the script again." }
-            if ($chk.Digest -ne $digest -or $chk.Total -ne $p.Size) { throw "$($p.Name): the file on the PC doesn't match the phone. Run the script again." }
-            $verified = $true
-        }
-    } else {
-        $phoneSha = ((Invoke-PhoneShell "cat /tmp/r8s_sha") -split "\s+")[0]
-        $ddLog = Invoke-PhoneShell "cat /tmp/r8s_dd"
-        Invoke-PhoneShell "rm -f /tmp/r8s_f /tmp/r8s_sha /tmp/r8s_dd" | Out-Null
-        if ($phoneSha -notmatch '^[0-9a-f]{64}$') { throw "$($p.Name): no hash from the phone. dd said: $ddLog" }
-        if ($ddLog -match '(\d+) bytes' -and [int64]$Matches[1] -ne $p.Size) {
-            throw "$($p.Name): read $($Matches[1]) of $($p.Size) bytes. dd said: $ddLog"
-        }
-        if (-not $SkipPcVerify) {
-            $chk = Get-GzipSha256 $out "Checking $($p.Name)"
-            if ($chk.Hash -ne $phoneSha -or $chk.Bytes -ne $p.Size) {
-                throw "$($p.Name): the file on the PC doesn't match the phone (got $($chk.Bytes) bytes, $($chk.Hash)). Run the backup again."
-            }
-            $verified = $true
-        }
-    }
-    Write-Host ("    {0} -> {1} in {2:mm\:ss}{3}" -f (Format-Size $p.Size), (Format-Size $gzBytes), $t, $(if ($verified) { ", verified" } else { "" }))
-    $results += [pscustomobject]@{ Name = $p.Name; Node = $p.Node; Size = $p.Size; Format = $(if ($sparse) { "sparse" } else { "gzip" });
-                                   Sha256 = $phoneSha; Digest = $digest; File = $file; GzBytes = $gzBytes }
+$results = [System.Collections.ArrayList]@($kept)
+$nodeOf = @{}; $sizeOf = @{}
+foreach ($p in $parts) { $nodeOf[$p.Name] = $p.Node; $sizeOf[$p.Name] = $p.Size }
+$saveProgress = {
+    param($j)
+    $name = $j.Name -replace '(\.\d+)?\.r8s$', ''
+    [void]$results.Add([pscustomobject]@{ Name = $name; Node = $nodeOf[$name]; Size = $sizeOf[$name]; File = $j.Name;
+                                          Start = $j.Start; Length = $j.Length; Digest = $j.Digest; NonZero = $j.NonZero;
+                                          Chunks = $j.Chunks; Bytes = (Get-Item $j.File).Length })
     ConvertTo-Json -InputObject @($results) -Depth 3 | Set-Content (Join-Path $dest "progress.json")
 }
+$swAll = [Diagnostics.Stopwatch]::StartNew()
+$expect = $rawTotal - $userdataSize + [math]::Max($dataUsedKB * 1KB, 0)
+try {
+    $null = Invoke-R8sJobs $jobs $Parallel "Backing up" $expect $saveProgress
+} catch {
+    if ((Invoke-AdbRaw @("get-state")).Out -ne "recovery") {
+        throw ("The phone disconnected during the backup. Nothing on the phone was changed. " +
+               "Plug it back in, boot TWRP, and run .\Backup-Android.ps1 again: it continues where it stopped.")
+    }
+    throw "Backup stopped: $($_.Exception.Message). Run .\Backup-Android.ps1 again: finished parts are kept."
+}
+
+# One entry per partition, with its parts.
+$entries = @()
+foreach ($p in $parts) {
+    $pieces = @($results | Where-Object Name -eq $p.Name | Sort-Object { [int64]$_.Start })
+    $covered = ($pieces | Measure-Object Length -Sum).Sum
+    if ($covered -ne $p.Size) { throw "$($p.Name): the saved parts cover $covered of $($p.Size) bytes." }
+    $nz = ($pieces | Measure-Object NonZero -Sum).Sum
+    $entries += [pscustomobject]@{ Name = $p.Name; Node = $p.Node; Size = $p.Size; Format = "r8s2"; ChunkKB = $ChunkKB;
+                                   NonZero = $nz; Pieces = @($pieces | ForEach-Object { [pscustomobject]@{ File = $_.File; Start = $_.Start; Length = $_.Length; Digest = $_.Digest; Bytes = $_.Bytes } }) }
+    Write-Host ("  {0,-16} {1,10} -> {2,10}" -f $p.Name, (Format-Size $p.Size), (Format-Size $nz))
+}
+$ud = $entries | Where-Object Name -eq "userdata"
+if ($ud -and $dataUsedKB -gt 0 -and $ud.NonZero -gt (3 * $dataUsedKB * 1KB + 4GB)) {
+    Write-Warning ("userdata sent {0} of blocks but holds only {1} of files: the trim didn't reach the storage, so this backup is bigger than it needs to be (still complete)." -f (Format-Size $ud.NonZero), (Format-Size ($dataUsedKB * 1KB)))
+}
+$results = $entries
 
 $manifest = [pscustomobject]@{
-    Format     = 1
+    Format     = 2
     Created    = (Get-Date).ToString("s")
     Bootloader = $bl
-    Device     = "r8s"
+    Device     = $script:Device
     Partitions = $results
     Luns       = $luns
 }
 $manifest | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $dest "manifest.json")
 Invoke-PhoneShell "mount /data 2>/dev/null; true" | Out-Null   # so TWRP shows the storage size again
 
-$total = ($results | Measure-Object GzBytes -Sum).Sum
+$total = ($results | ForEach-Object { $_.Pieces } | Measure-Object Bytes -Sum).Sum
 Write-Host ("`nBackup complete: {0}`n{1} partitions, {2} on disk, took {3:hh\:mm\:ss}." -f $dest, $results.Count, (Format-Size $total), $swAll.Elapsed)
 Write-Host "Restore with: .\Restore-Android.ps1   (phone in TWRP)"
 Write-Host "Keep a second copy of this folder somewhere else."

@@ -23,7 +23,8 @@ param(
     [string]$BackupDir,
     [string[]]$Partitions,
     [switch]$All,
-    [switch]$NoVerify
+    [switch]$NoVerify,
+    [int]$Parallel = 4
 )
 . "$PSScriptRoot\Common.ps1"
 . "$PSScriptRoot\AdbStream.ps1"
@@ -47,7 +48,7 @@ if ($bl -ne $manifest.Bootloader) {
     Confirm-Danger ("The phone's bootloader is $bl, but the backup was made on $($manifest.Bootloader). " +
         "The ROM may not boot on a different bootloader, and an older bootloader can't be flashed back.")
 }
-$missing = Invoke-PhoneShell "for t in gzip sha256sum dd blockdev; do command -v `$t >/dev/null 2>&1 || echo `$t; done"
+$missing = Invoke-PhoneShell "for t in sha256sum dd blockdev; do command -v `$t >/dev/null 2>&1 || echo `$t; done"
 if ($missing) { throw "TWRP is missing: $($missing -replace "`n", ', ')." }
 
 # ---- check adb exec-in works before trusting it with GBs --------------------
@@ -172,7 +173,8 @@ Get-PhonePartitions | ForEach-Object { $now[$_.Name] = $_ }
 foreach ($p in $todo) {
     if (-not $now.ContainsKey($p.Name)) { throw "Partition '$($p.Name)' doesn't exist on the phone now. Reboot TWRP and retry." }
     if ($now[$p.Name].Size -ne [int64]$p.Size) { throw "'$($p.Name)' is $($now[$p.Name].Size) bytes now but $($p.Size) in the backup." }
-    if (-not (Test-Path (Join-Path $BackupDir $p.File))) { throw "Missing file $($p.File) in the backup." }
+    $files = if ($p.Format -eq "r8s2") { @($p.Pieces | ForEach-Object File) } else { @($p.File) }
+    foreach ($f in $files) { if (-not (Test-Path (Join-Path $BackupDir $f))) { throw "Missing file $f in the backup." } }
 }
 
 Write-Host "`nWill restore $($todo.Count) partitions:"
@@ -183,33 +185,58 @@ Install-SparseHelper
 $still = Dismount-PhoneFilesystems
 if ($still) { throw "TWRP still has $($still -join ', ') mounted and won't let go. Reboot TWRP, don't enter a PIN or decrypt, and run this again." }
 $swAll = [Diagnostics.Stopwatch]::StartNew()
-$i = 0
-foreach ($p in $todo) {
-    $i++
+Write-Host ("Phone CRC: {0}" -f (Invoke-PhoneShell "/tmp/r8s-sparse crc"))
+
+# Old-format (gzip) images: one at a time, decompressed on the PC. TWRP's toybox gzip produced
+# nothing when fed from adb exec-in (0 bytes reached dd), while "cat >" from exec-in is fine.
+foreach ($p in @($todo | Where-Object Format -eq "gzip")) {
     $node = $now[$p.Name].Node
-    Write-Host ("[{0}/{1}] {2} -> {3}" -f $i, $todo.Count, $p.Name, $node)
-    if ($p.Format -eq "sparse") {
-        $t = Send-AdbStream "/tmp/r8s-sparse restore $node 2>/tmp/r8s_err" (Join-Path $BackupDir $p.File) "Restoring $($p.Name)"
-        $err = Invoke-PhoneShell "cat /tmp/r8s_err; rm -f /tmp/r8s_err"
-        if ($err -notmatch 'restored chunks \d+ digest ([0-9a-f]{16})' -or $Matches[1] -ne $p.Digest) {
-            throw "$($p.Name): restore failed on the phone: $err"
-        }
-        if (-not $NoVerify) {
-            Write-Host "    checking..."
-            $d = (Invoke-PhoneShell "/tmp/r8s-sparse digest $node") -split "\s+"
-            if ($d[2] -ne $p.Digest) { throw "$($p.Name): read-back digest $($d[2]) doesn't match the backup $($p.Digest). Run the restore again." }
-        }
-    } else {
-        # Decompress on the PC and send plain data: TWRP's toybox gzip produced nothing when
-        # fed from adb exec-in (0 bytes reached dd), while "cat >" from exec-in is fine.
-        $t = Send-AdbGunzipStream "cat > $node; sync" (Join-Path $BackupDir $p.File) "Restoring $($p.Name)"
-        if (-not $NoVerify) {
-            Write-Host "    checking..."
-            $sha = ((Invoke-PhoneShell "sha256sum $node") -split "\s+")[0]
-            if ($sha -ne $p.Sha256) { throw "$($p.Name): read-back hash $sha doesn't match the backup $($p.Sha256). Run the restore again." }
-        }
+    Write-Host ("{0} -> {1} (gzip)" -f $p.Name, $node)
+    $t = Send-AdbGunzipStream "cat > $node; sync" (Join-Path $BackupDir $p.File) "Restoring $($p.Name)"
+    if (-not $NoVerify) {
+        $sha = ((Invoke-PhoneShell "sha256sum $node") -split "\s+")[0]
+        if ($sha -ne $p.Sha256) { throw "$($p.Name): read-back hash $sha doesn't match the backup $($p.Sha256). Run the restore again." }
     }
     Write-Host ("    done in {0:mm\:ss}{1}" -f $t, $(if ($NoVerify) { "" } else { ", verified" }))
 }
+
+# Sparse images (v1: one per partition; v2: parts of up to 4 GiB): $Parallel streams at once.
+# The helper discards each part's range, writes its blocks (checking every CRC) and checks the
+# trailer's digest; then every part is read back and its digest compared with the backup's.
+$send = @(); $check = @()
+foreach ($p in @($todo | Where-Object { $_.Format -ne "gzip" })) {
+    $node = $now[$p.Name].Node
+    if ($p.Format -eq "r8s2") {
+        foreach ($c in $p.Pieces) {
+            $send  += New-R8sJob "$($p.Name)@$($c.Start)" "send" "/tmp/r8s-sparse restore $node" (Join-Path $BackupDir $c.File) ([int64]$c.Start) ([int64]$c.Length)
+            $check += [pscustomobject]@{ Name = "$($p.Name)@$($c.Start)"; Want = $c.Digest; Cmd = "/tmp/r8s-sparse digest $node $($p.ChunkKB) $($c.Start) $($c.Length)"; Length = [int64]$c.Length }
+        }
+    } else {
+        $send  += New-R8sJob $p.Name "send" "/tmp/r8s-sparse restore $node" (Join-Path $BackupDir $p.File) 0 ([int64]$p.Size)
+        $check += [pscustomobject]@{ Name = $p.Name; Want = $p.Digest; Cmd = "/tmp/r8s-sparse digest $node"; Length = [int64]$p.Size }
+    }
+}
+$send = @($send | Sort-Object { (Get-Item $_.File).Length } -Descending)
+$bytes = ($send | ForEach-Object { (Get-Item $_.File).Length } | Measure-Object -Sum).Sum
+Write-Host ("Writing {0} parts ({1}), {2} at a time..." -f $send.Count, (Format-Size $bytes), $Parallel)
+$null = Invoke-R8sJobs $send $Parallel "Restoring" $bytes
+foreach ($j in $send) {
+    $want = ($check | Where-Object Name -eq $j.Name).Want
+    if ($j.Stderr -notmatch 'restored chunks \d+ digest ([0-9a-f]{16})' -or $Matches[1] -ne $want) {
+        throw "$($j.Name): restore failed on the phone: $($j.Stderr)"
+    }
+}
+if (-not $NoVerify) {
+    Write-Host "Reading everything back to check it..."
+    $jobs = @($check | Sort-Object Length -Descending | ForEach-Object { New-R8sJob $_.Name "text" $_.Cmd $null })
+    $null = Invoke-R8sJobs $jobs $Parallel "Checking"
+    foreach ($j in $jobs) {
+        $want = ($check | Where-Object Name -eq $j.Name).Want
+        $got = ($j.Stdout -split "\s+")[2]
+        if ($got -ne $want) { throw "$($j.Name): read-back digest $got doesn't match the backup $want. Run the restore again." }
+    }
+    Write-Host "All $($jobs.Count) parts read back and match the backup."
+}
+Invoke-PhoneShell "sync" | Out-Null
 
 Write-Host ("`nAndroid restored in {0:hh\:mm\:ss}. Reboot > System." -f $swAll.Elapsed) -ForegroundColor Green

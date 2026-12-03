@@ -57,4 +57,18 @@ jobs:
             $failed = $false; try { [void][R8sSparse]::Verify($f) } catch { $failed = $true }
             if (-not $failed) { throw "R8sSparse.Verify accepted a damaged file" }
           }
+          # Parallel-stream receiver: CRC-32, and a v2 (ranged, 4 KiB chunks) stream from the real helper.
+          if ([R8sJobs]::Crc([Text.Encoding]::ASCII.GetBytes("123456789"), 9) -ne [uint32]3421780262) { throw "R8sJobs.Crc wrong" }
+          $gzb = [Convert]::FromBase64String("H4sICEgiEWsCA3MyLnI4cwALsggODggKNmIQYGQAAwEGnPQSEZ3JDKNgFIyCgQeMTMwsrGzsHJxc3Dy8fPwCgkLCIqJi4hKSUtIysnLyCopKyiqqauoamlraOrp6+gaGRsYmpmbmFpZW1ja2dvYOjk7OLq5u7h6eXt4+vn7+AYFBwSGhYeERkVHRMbFx8QmJScmjgTwKRsEoGAWjYBSMglEwCkbBiO94wMcDsiInvB0Nj+EFEP3E0bAYBaNgFIyCUTAKRsEoGAWjYBSMglGAAP+hoEAQMi7ABBWvC3h2NHnJhmsMCpAwAgD0exXjaCAAAA==")
+          $gzs = New-Object IO.Compression.GZipStream((New-Object IO.MemoryStream(,$gzb)), [IO.Compression.CompressionMode]::Decompress)
+          $ms = New-Object IO.MemoryStream; $gzs.CopyTo($ms); $v2 = $ms.ToArray()
+          $recv = [R8sJobs].GetMethod("ReceiveDump", [Reflection.BindingFlags]"NonPublic,Static")
+          foreach ($damage in $false, $true) {
+            $data = [byte[]]$v2.Clone(); if ($damage) { $data[5100 - 4096 + 48 + 10] = $data[5100 - 4096 + 48 + 10] -bxor 1 }
+            $j = New-R8sJob "t" "dump" "x" (Join-Path $env:RUNNER_TEMP "v2.r8s")
+            $ok = $true
+            try { [void]$recv.Invoke($null, @([IO.Stream](New-Object IO.MemoryStream(,$data)), $j)) } catch { $ok = $false; $msg = $_.Exception.GetBaseException().Message }
+            if ($damage) { if ($ok) { throw "ReceiveDump accepted a damaged stream" } else { Write-Host "damaged stream rejected: $msg" } }
+            elseif (-not $ok -or $j.Digest -ne "d6b0a463c5e6507e" -or $j.NonZero -ne 8192 -or $j.Total -ne 70000) { throw "ReceiveDump wrong: $ok $msg $($j.Digest) $($j.NonZero) $($j.Total)" }
+          }
           Write-Host "helpers ok"
