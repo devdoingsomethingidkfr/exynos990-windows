@@ -2,7 +2,7 @@
 # All scripts talk to the phone over adb while it is booted into TWRP.
 
 $ErrorActionPreference = "Stop"
-$script:DefaultDataDir = "D:\woa"
+$script:DefaultDataDir = if ($env:WOA_ROOT) { $env:WOA_ROOT } else { "D:\woa" }
 
 # adb: PATH first, then a platform-tools folder next to these scripts or in D:\woa.
 $script:Adb = (Get-Command adb -ErrorAction SilentlyContinue).Source
@@ -112,8 +112,10 @@ function Get-PartitionNode([string]$Name) {
     return $node
 }
 
+# WOA_YES=1 (set by the installer app, which asked the user once up front) answers YES.
 function Confirm-Danger([string]$What) {
     Write-Warning $What
+    if ($env:WOA_YES -eq "1") { Write-Host "Type YES to continue: YES (installer)"; return }
     $answer = Read-Host "Type YES to continue"
     if ($answer -ne "YES") { throw "Aborted by user." }
 }

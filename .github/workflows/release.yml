@@ -14,6 +14,9 @@ on:
       drivers_run:
         description: "Run id of a successful 'Build Windows drivers (ARM64)' run"
         default: "46141288082"
+      installer_run:
+        description: "Run id of a successful 'Build installer app' run (empty: no installer in the release)"
+        default: ""
       prerelease:
         description: "Mark as pre-release"
         type: boolean
@@ -43,6 +46,15 @@ jobs:
           run-id: ${{ inputs.drivers_run }}
           github-token: ${{ github.token }}
 
+      - uses: actions/download-artifact@v4
+        if: ${{ inputs.installer_run != '' }}
+        with:
+          pattern: installer-*
+          path: dl/installer
+          merge-multiple: true
+          run-id: ${{ inputs.installer_run }}
+          github-token: ${{ github.token }}
+
       - name: Assemble
         run: |
           set -e
@@ -54,6 +66,9 @@ jobs:
           done
           (cd rel && sha256sum Mu-*.img Mu-*-odin.tar.md5 esp-*.img.gz > SHA256SUMS)
           (cd dl/drivers && zip -qr ../../rel/r8s-drivers-arm64.zip .)
+          # SHA256SUMS lists the drivers zip too (the installer app checks every download).
+          (cd rel && sha256sum r8s-drivers-arm64.zip >> SHA256SUMS)
+          if [ -d dl/installer ]; then cp dl/installer/*.zip rel/; (cd rel && sha256sum exynos990-windows-installer-*.zip >> SHA256SUMS); fi
           test -f "docs/releases/${{ inputs.tag }}.md"
           ls -l rel
 

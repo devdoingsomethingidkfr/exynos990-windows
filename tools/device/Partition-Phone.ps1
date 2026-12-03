@@ -21,8 +21,8 @@
 param(
     [int]$EspSizeMiB = 1024,
     [string]$EspImage = "",     # default: this phone's esp-<device>.img.gz (Find-EspImage)
-    [string]$BackupDir = "D:\woa\backups",
-    [string]$Scratch = "D:\woa\scratch",
+    [string]$BackupDir = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\backups",
+    [string]$Scratch = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\scratch",
     [switch]$DryRun
 )
 . "$PSScriptRoot\Common.ps1"

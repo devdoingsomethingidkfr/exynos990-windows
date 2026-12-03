@@ -4,7 +4,7 @@
   data, ~11 GB), read-only on the phone. Phone in TWRP. Used to read Windows' logs when
   TWRP's NTFS driver can't (4 KB sectors with 1 KB MFT records).
 #>
-param([string]$Out = "D:\woa\scratch\win-back.sparse")
+param([string]$Out = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\scratch\win-back.sparse")
 . "$PSScriptRoot\Common.ps1"
 . "$PSScriptRoot\AdbStream.ps1"
 

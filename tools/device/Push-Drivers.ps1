@@ -6,7 +6,7 @@
       S:\r8s-install-drivers.cmd
   and restart.
 #>
-param([string]$Drivers = "D:\woa\drivers")
+param([string]$Drivers = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\drivers")
 . "$PSScriptRoot\Common.ps1"
 
 $null = Assert-R8sInRecovery

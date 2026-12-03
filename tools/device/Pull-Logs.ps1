@@ -12,7 +12,7 @@
                   Pulling it also clears the "new Windows log" flag, so the
                   next boot goes on to Windows again.
 #>
-param([string]$OutDir = "D:\woa\logs")
+param([string]$OutDir = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\logs")
 . "$PSScriptRoot\Common.ps1"
 
 $null = Assert-R8sInRecovery

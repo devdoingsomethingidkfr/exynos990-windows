@@ -20,9 +20,9 @@
     Boot Manager menu / Windows logo         -> it works; continue normally.
 #>
 param(
-    [string]$Source   = "D:\woa\WinPE",
+    [string]$Source   = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\WinPE",
     [string]$EspImage = "",     # default: the DEBUG build's ESP image, else a RELEASE one
-    [string]$Scratch  = "D:\woa\scratch",
+    [string]$Scratch  = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\scratch",
     [switch]$NoAcpi      # experiment: tracer hides the ACPI tables from Boot Manager
 )
 . "$PSScriptRoot\Common.ps1"

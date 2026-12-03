@@ -1,0 +1,46 @@
+name: Build installer app
+
+on:
+  push:
+    paths:
+      - "installer/**"
+      - "tools/device/**"
+      - "tools/windows/**"
+      - ".github/workflows/build-installer.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    strategy:
+      matrix:
+        rid: [win-x64, win-arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Publish (self-contained, one exe + the scripts folder)
+        shell: pwsh
+        run: |
+          dotnet publish installer/S20Installer/S20Installer.csproj -c Release -r ${{ matrix.rid }} --self-contained true `
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none `
+            -o out/installer/${{ matrix.rid }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem -Recurse out/installer/${{ matrix.rid }} | ForEach-Object { "{0,12}  {1}" -f $_.Length, $_.FullName }
+          foreach ($f in "Exynos990WindowsInstaller.exe", "scripts/device/Backup-Android.ps1", "scripts/device/bin/r8s-sparse", "scripts/windows/Build-WindowsImage.ps1") {
+            if (-not (Test-Path "out/installer/${{ matrix.rid }}/$f")) { throw "missing $f" }
+          }
+
+      - name: Zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path out/installer/${{ matrix.rid }}/* -DestinationPath out/exynos990-windows-installer-${{ matrix.rid }}.zip
+          (Get-FileHash out/exynos990-windows-installer-${{ matrix.rid }}.zip -Algorithm SHA256).Hash.ToLower()
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.rid }}
+          path: out/exynos990-windows-installer-${{ matrix.rid }}.zip

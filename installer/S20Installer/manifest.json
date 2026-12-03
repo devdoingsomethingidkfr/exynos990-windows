@@ -1,0 +1,24 @@
+{
+  "repo": "devdoingsomethingidkfr/exynos990-windows",
+  "windows": {
+    "search": "22631 arm64",
+    "titlePrefix": "Windows 11, version 23H2",
+    "lang": "en-us",
+    "edition": "professional"
+  },
+  "twrpPartitions": [ "RECOVERY", "VBMETA", "VBMETA_SAMSUNG" ],
+  "devices": [
+    { "code": "r8s",    "name": "Galaxy S20 FE",       "model": "G780F", "tested": true,
+      "twrp": null },
+    { "code": "x1slte", "name": "Galaxy S20",          "model": "G980F", "tested": false,
+      "twrp": { "name": "ArtisanROM_SM-G980F_SM-G981B_20260202.tar", "url": "https://pixeldrain.com/api/file/J9kMZ5zY?download", "sha256": null } },
+    { "code": "x1s",    "name": "Galaxy S20 5G",       "model": "G981B", "tested": false,
+      "twrp": { "name": "ArtisanROM_SM-G980F_SM-G981B_20260202.tar", "url": "https://pixeldrain.com/api/file/J9kMZ5zY?download", "sha256": null } },
+    { "code": "y2slte", "name": "Galaxy S20+",         "model": "G985F", "tested": false,
+      "twrp": { "name": "ArtisanROM_SM-G985F_SM-G986B_20260202.tar", "url": "https://pixeldrain.com/api/file/81gdfaAH?download", "sha256": null } },
+    { "code": "y2s",    "name": "Galaxy S20+ 5G",      "model": "G986B", "tested": false,
+      "twrp": { "name": "ArtisanROM_SM-G985F_SM-G986B_20260202.tar", "url": "https://pixeldrain.com/api/file/81gdfaAH?download", "sha256": null } },
+    { "code": "z3s",    "name": "Galaxy S20 Ultra 5G", "model": "G988B", "tested": false,
+      "twrp": { "name": "ArtisanROM_SM-G988B_20260202.tar", "url": "https://pixeldrain.com/api/file/MPBaC63b?download", "sha256": null } }
+  ]
+}

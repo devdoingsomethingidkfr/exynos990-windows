@@ -25,7 +25,7 @@
   1 MiB blocks that hold data, each with a checksum.
 #>
 param(
-    [string]$OutDir = "D:\woa\backups",
+    [string]$OutDir = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\backups",
     [switch]$SkipPcVerify,
     [switch]$Force,
     [switch]$Fresh      # don't resume an unfinished backup; start a new folder
@@ -34,7 +34,7 @@ param(
 . "$PSScriptRoot\AdbStream.ps1"
 
 $bl = Assert-R8sInRecovery
-if ($OutDir -match '^[Cc]:') { throw "Refusing to write a multi-GB backup to C:. Use D:\woa\backups." }
+if ($OutDir -match '^[Cc]:' -and -not $env:WOA_ROOT) { throw "Refusing to write a multi-GB backup to C:. Use D:\woa\backups." }
 
 $missing = Invoke-PhoneShell "for t in gzip mkfifo sha256sum tee dd blockdev; do command -v `$t >/dev/null 2>&1 || echo `$t; done"
 if ($missing) { throw "TWRP is missing: $($missing -replace "`n", ', '). This TWRP build can't run the backup." }
@@ -152,7 +152,7 @@ foreach ($p in $parts) {
             Write-Warning ("userdata has {0} of non-empty blocks but only {1} of files: the trim didn't reach the storage." -f (Format-Size $nz), (Format-Size ($dataUsedKB * 1KB)))
             Write-Host "To shrink it: boot ArtisanROM, run 'adb shell', then 'su', then 'sm fstrim', wait a minute,"
             Write-Host "boot back to TWRP and run this script again (it continues where it stopped)."
-            if ((Read-Host "Or type YES to copy all $(Format-Size $nz) now") -ne "YES") { throw "Stopped before copying userdata." }
+            if ($env:WOA_YES -ne "1" -and (Read-Host "Or type YES to copy all $(Format-Size $nz) now") -ne "YES") { throw "Stopped before copying userdata." }
         }
         $file = "$($p.Name).sparse"
         $out = Join-Path $dest $file

@@ -18,14 +18,14 @@
   from the SD card:  pnputil /add-driver X:\r8slog.inf /install
 #>
 param(
-    [string]$Source   = "D:\woa\other-pe\winpe_desktop_nodrivers",
+    [string]$Source   = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\other-pe\winpe_desktop_nodrivers",
     [string]$EspImage = "",     # default: Find-EspImage
-    [string]$Scratch  = "D:\woa\scratch",
+    [string]$Scratch  = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\scratch",
     [switch]$BcdOnly,   # just re-push efi\microsoft\boot\bcd (fast; after a bcdedit tweak)
     [switch]$Trace,     # fast: restore the call tracer + a tracing startup.nsh (no 600 MB re-push)
     [switch]$Direct,    # no UEFI Shell / self-test: internal storage boots Windows Boot Manager straight away
     [switch]$NewBootMgr, # boot the desktop boot.wim with the 23H2 Boot Manager + BCD + boot.sdi from $BootFrom
-    [string]$BootFrom = "D:\woa\WinPE",
+    [string]$BootFrom = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\WinPE",
     [string]$TraceEfi = ""      # default: R8sTrace.efi next to the ESP image
 )
 . "$PSScriptRoot\Common.ps1"

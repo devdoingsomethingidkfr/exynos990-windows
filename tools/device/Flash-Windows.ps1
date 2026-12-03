@@ -20,9 +20,9 @@
   ready"): give it 15-40 minutes on one CPU core, without touching it.
 #>
 param(
-    [string]$In       = "D:\woa\out\windows",
+    [string]$In       = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\out\windows",
     [string]$EspImage = "",     # default: Find-EspImage
-    [string]$Scratch  = "D:\woa\scratch",
+    [string]$Scratch  = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\scratch",
     [switch]$Direct,
     [switch]$NoVerify
 )

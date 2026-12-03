@@ -34,7 +34,7 @@ $AndroidSet = @("boot", "init_boot", "vendor_boot", "dtbo", "vbmeta", "vbmeta_sa
 $NeverByDefault = @("efs", "sec_efs", "cpefs")
 
 if (-not $BackupDir) {
-    $BackupDir = Get-ChildItem "D:\woa\backups" -Directory -Filter "android-*" -ErrorAction SilentlyContinue |
+    $BackupDir = Get-ChildItem "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\backups" -Directory -Filter "android-*" -ErrorAction SilentlyContinue |
         Where-Object { Test-Path (Join-Path $_.FullName "manifest.json") } |
         Sort-Object Name | Select-Object -Last 1 -ExpandProperty FullName
     if (-not $BackupDir) { throw "No Android backup found in D:\woa\backups. Pass -BackupDir." }
@@ -112,7 +112,8 @@ if ($gptFixes.Count -gt 0) {
     }
     Write-Host "`nPartition table restored and verified."
     Write-Host "Now reboot TWRP (Reboot > Recovery) so it sees the old partitions, then run .\Restore-Android.ps1 again." -ForegroundColor Yellow
-    return
+    exit 3      # the installer app reboots TWRP and runs pass 2 when it sees this
+
 }
 Write-Host "Partition table matches the backup."
 

@@ -28,9 +28,9 @@
 param(
     [string]$Iso,
     [string]$Edition = "Windows 11 Pro",
-    [string]$Drivers = "D:\woa\drivers",
-    [string]$Out     = "D:\woa\out\windows",
-    [string]$Scratch = "D:\woa\scratch",
+    [string]$Drivers = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\drivers",
+    [string]$Out     = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\out\windows",
+    [string]$Scratch = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\scratch",
     [string]$UserName = "User",
     [string]$Password = "r8s",
     # Keep the VHDX of an earlier run that got as far as the drivers (skips the 15-30 min apply).
@@ -44,11 +44,11 @@ if (-not ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal
     throw "Run this in an Administrator PowerShell."
 }
 foreach ($p in $Out, $Scratch) {
-    if ($p -match '^[Cc]:') { throw "Refusing to work on C: ($p). Use D:\woa." }
+    if ($p -match '^[Cc]:' -and -not $env:WOA_ROOT) { throw "Refusing to work on C: ($p). Use D:\woa." }
     New-Item -ItemType Directory -Force -Path $p | Out-Null
 }
 if (-not $Iso) {
-    $Iso = Get-ChildItem "D:\woa\iso" -Recurse -Filter *.iso -ErrorAction SilentlyContinue |
+    $Iso = Get-ChildItem "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\iso" -Recurse -Filter *.iso -ErrorAction SilentlyContinue |
         Where-Object Name -match 'A64|ARM64' | Sort-Object Length -Descending | Select-Object -First 1 -ExpandProperty FullName
 }
 if (-not $Iso -or -not (Test-Path $Iso)) { throw "No ARM64 Windows ISO found in D:\woa\iso. Pass -Iso." }

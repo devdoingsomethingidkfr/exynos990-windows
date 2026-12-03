@@ -8,7 +8,7 @@
   System32\winevt\Logs\System.evtx     - the System event log (open it in Event Viewer)
   Minidump\*.dmp                       - crash dumps, if any
 #>
-param([string]$Out = ("D:\woa\logs\windows-" + (Get-Date -Format "yyyyMMdd-HHmmss")))
+param([string]$Out = ("$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\logs\windows-" + (Get-Date -Format "yyyyMMdd-HHmmss")))
 . "$PSScriptRoot\Common.ps1"
 
 $null = Assert-R8sInRecovery
