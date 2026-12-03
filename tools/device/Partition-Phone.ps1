@@ -14,12 +14,19 @@
     4. recomputes the CRCs, writes both GPT copies and reads them back,
     5. writes esp-<device>.img.gz (FAT32 + UEFI Shell self-test) to the ESP.
 
+  With -KeepAndroidGB N (dual boot) userdata keeps its slot, shrunk to N GB, and esp and
+  win follow it in two free slots. Android's file system must then be formatted to the new
+  size (Setup-DualBoot.ps1).
+
   Nothing outside userdata's sectors changes. -DryRun stops after step 3 and
   saves the new tables to D:\woa\scratch for inspection.
   Destroys all Android data. Run Backup-Phone.ps1 first.
 #>
 param(
     [int]$EspSizeMiB = 1024,
+    # Dual boot: keep this many GB of userdata for Android (it must be formatted afterwards:
+    # Setup-DualBoot.ps1 does that and puts Android's data back). 0 = Windows only.
+    [int]$KeepAndroidGB = 0,
     [string]$EspImage = "",     # default: this phone's esp-<device>.img.gz (Find-EspImage)
     [string]$BackupDir = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\backups",
     [string]$Scratch = "$(if ($env:WOA_ROOT) { $env:WOA_ROOT } else { 'D:\woa' })\scratch",
@@ -163,23 +170,39 @@ $ui = $num - 1; $uo = $ui * 128
 $names = for ($i = 0; $i -lt $ph.EntCount; $i++) { Get-EntryName $entries ($i * 128) }
 if ($names[$ui] -ne "userdata") { throw "Slot $num is '$($names[$ui])', not userdata." }
 if ($names -contains "esp" -or $names -contains "win") { throw "esp/win already exist. Already partitioned?" }
-$free = -1
+$freeSlots = @()
 for ($i = 0; $i -lt $ph.EntCount; $i++) {
-    if ((Get-U64 $entries ($i * 128 + 32)) -eq 0 -and (Get-U64 $entries ($i * 128 + 40)) -eq 0) { $free = $i; break }
+    if ((Get-U64 $entries ($i * 128 + 32)) -eq 0 -and (Get-U64 $entries ($i * 128 + 40)) -eq 0) { $freeSlots += $i }
 }
-if ($free -lt 0) { throw "No free GPT slot for 'win'." }
+$need = if ($KeepAndroidGB -gt 0) { 2 } else { 1 }
+if ($freeSlots.Count -lt $need) { throw "Not enough free GPT slots ($($freeSlots.Count), need $need)." }
+$free = $freeSlots[0]
 
 $first   = Get-U64 $entries ($uo + 32)
 $last    = Get-U64 $entries ($uo + 40)
 $uGuid   = [Guid]::new([byte[]](Get-Slice $entries ($uo + 16) 16))
-$espLast = $first + [uint64]([int64]$EspSizeMiB * 1MB / $ss) - 1
-if ($espLast + [uint64](8GB / $ss) -gt $last) { throw "userdata is too small for a $EspSizeMiB MiB ESP plus 8 GB for Windows." }
-
 $espType = [Guid]"C12A7328-F81F-11D2-BA4B-00A0C93EC93B"   # EFI System
 $winType = [Guid]"EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"   # Microsoft basic data
 $newEntries = Get-Slice $entries 0 $entries.Length
-Set-Entry $newEntries $uo           $espType $uGuid           $first         $espLast "esp"
-Set-Entry $newEntries ($free * 128) $winType ([Guid]::NewGuid()) ($espLast + 1) $last  "win"
+$align = [uint64](1MB / $ss)
+if ($KeepAndroidGB -gt 0) {
+    # userdata [first .. andLast] stays Android's (same slot, name, type, GUID); esp and win follow.
+    $andLast = $first + [uint64]([int64]$KeepAndroidGB * 1GB / $ss) - 1
+    $espFirst = $andLast + 1
+    $espLast = $espFirst + [uint64]([int64]$EspSizeMiB * 1MB / $ss) - 1
+    if ($espLast + [uint64](30GB / $ss) -gt $last) { throw "Keeping $KeepAndroidGB GB for Android leaves less than 30 GB for Windows." }
+    Set-Bytes $newEntries ($uo + 40) ([BitConverter]::GetBytes([uint64]$andLast))
+    Set-Entry $newEntries ($freeSlots[0] * 128) $espType ([Guid]::NewGuid()) $espFirst $espLast "esp"
+    Set-Entry $newEntries ($freeSlots[1] * 128) $winType ([Guid]::NewGuid()) ($espLast + 1) $last "win"
+    $espSlot = $freeSlots[0] + 1; $winSlot = $freeSlots[1] + 1
+} else {
+    $espFirst = $first
+    $espLast = $first + [uint64]([int64]$EspSizeMiB * 1MB / $ss) - 1
+    if ($espLast + [uint64](8GB / $ss) -gt $last) { throw "userdata is too small for a $EspSizeMiB MiB ESP plus 8 GB for Windows." }
+    Set-Entry $newEntries $uo           $espType $uGuid           $first         $espLast "esp"
+    Set-Entry $newEntries ($free * 128) $winType ([Guid]::NewGuid()) ($espLast + 1) $last  "win"
+    $espSlot = $num; $winSlot = $free + 1
+}
 $crc = Get-Crc32 $newEntries 0 $entBytesLen
 Update-HeaderCrcs $pHdrBlock $ph.Size $crc
 Update-HeaderCrcs $bHdrBlock $bh.Size $crc
@@ -188,15 +211,18 @@ if (-not (Read-Header $pHdrBlock).CrcOk -or -not (Read-Header $bHdrBlock).CrcOk)
 $fmt = "{0,-9} slot {1,-3} sectors {2,10}-{3,-10} {4,9:N0} MB"
 Write-Host "`nPlan on ${disk}:"
 Write-Host ($fmt -f "userdata", $num, $first, $last, (($last - $first + 1) * $ss / 1MB)) " (now)"
-Write-Host ($fmt -f "esp", $num, $first, $espLast, (($espLast - $first + 1) * $ss / 1MB))
-Write-Host ($fmt -f "win", ($free + 1), ($espLast + 1), $last, (($last - $espLast) * $ss / 1MB))
+if ($KeepAndroidGB -gt 0) {
+    Write-Host ($fmt -f "userdata", $num, $first, $andLast, (($andLast - $first + 1) * $ss / 1MB)) " (Android, to be formatted)"
+}
+Write-Host ($fmt -f "esp", $espSlot, $espFirst, $espLast, (($espLast - $espFirst + 1) * $ss / 1MB))
+Write-Host ($fmt -f "win", $winSlot, ($espLast + 1), $last, (($last - $espLast) * $ss / 1MB))
 
 [System.IO.File]::WriteAllBytes((Join-Path $Scratch "gpt_new_entries.bin"), $newEntries)
 [System.IO.File]::WriteAllBytes((Join-Path $Scratch "gpt_new_primary_header.bin"), $pHdrBlock)
 [System.IO.File]::WriteAllBytes((Join-Path $Scratch "gpt_new_backup_header.bin"), $bHdrBlock)
 if ($DryRun) { Write-Host "`nDry run: nothing written. New tables saved in $Scratch."; return }
 
-Confirm-Danger "This deletes userdata (all Android data) and rewrites the partition table of $disk."
+Confirm-Danger $(if ($KeepAndroidGB -gt 0) { "This shrinks userdata to $KeepAndroidGB GB (Android's data must be put back afterwards) and rewrites the partition table of $disk." } else { "This deletes userdata (all Android data) and rewrites the partition table of $disk." })
 
 # ------------------------------------------------------- 4. write GPT -----
 Invoke-PhoneShell "umount /data 2>/dev/null; umount /sdcard 2>/dev/null; true" | Out-Null
@@ -222,8 +248,12 @@ if ($rawSize -gt [int64]$EspSizeMiB * 1MB) { throw "ESP image ($rawSize B) is la
 $hash = (Get-FileHash $raw -Algorithm SHA256).Hash.ToLower()
 
 Invoke-Adb push $raw /tmp/esp-r8s.img | Out-Null
-Invoke-PhoneShell "dd if=/tmp/esp-r8s.img of=$disk$num bs=4M; sync" | Out-Null
-$back = Invoke-PhoneShell "head -c $rawSize $disk$num | sha256sum | cut -d' ' -f1"
+# Through the whole disk at the esp's offset: the kernel only learns the new partitions after a reboot.
+$blk = [int64]$ss * 256
+if ((([int64]$espFirst * $ss) % $blk) -ne 0) { $blk = $ss }
+$seek = [int64]$espFirst * $ss / $blk
+Invoke-PhoneShell "dd if=/tmp/esp-r8s.img of=$disk bs=$blk seek=$seek conv=notrunc; sync" | Out-Null
+$back = Invoke-PhoneShell "dd if=$disk bs=$blk skip=$seek count=$([math]::Ceiling($rawSize / $blk)) 2>/dev/null | head -c $rawSize | sha256sum | cut -d' ' -f1"
 Invoke-PhoneShell "rm -f /tmp/esp-r8s.img" | Out-Null
 Remove-Item $raw
 if ($back -ne $hash) { throw "ESP verification failed: wrote $hash, read back $back." }

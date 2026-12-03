@@ -28,6 +28,7 @@
   <!-- The phone and PC scripts the app runs, next to the exe in scripts\device and scripts\windows. -->
   <ItemGroup>
     <Content Include="..\..\tools\device\*.ps1" Link="scripts\device\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <Content Include="..\..\tools\device\dualboot\*" Link="scripts\device\dualboot\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <Content Include="..\..\tools\device\bin\*" Link="scripts\device\bin\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <Content Include="..\..\tools\windows\*.ps1" Link="scripts\windows\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
   </ItemGroup>

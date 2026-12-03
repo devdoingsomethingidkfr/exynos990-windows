@@ -392,6 +392,16 @@ try {
     New-Item -ItemType Directory -Force -Path "${W}:\Windows\Panther" | Out-Null
     [IO.File]::WriteAllText("${W}:\Windows\Panther\unattend.xml", $unattend, (New-Object Text.UTF8Encoding $false))
 
+    # Dual boot (Setup-DualBoot.ps1): the "Restart to Android" tool and Android's boot/uh images.
+    $dualKit = Join-Path $script:DefaultDataDir "dualboot\windows"
+    if (Test-Path (Join-Path $dualKit "android-boot.img")) {
+        Write-Host "==> Dual boot: 'Restart to Android' on the desktop"
+        New-Item -ItemType Directory -Force -Path "${W}:\r8s\dualboot", "${W}:\Users\Public\Desktop" | Out-Null
+        Copy-Item "$dualKit\*" "${W}:\r8s\dualboot\" -Force
+        [IO.File]::WriteAllText("${W}:\Users\Public\Desktop\Restart to Android.cmd",
+            "@call ""C:\r8s\dualboot\Restart to Android.cmd""`r`n", [Text.Encoding]::ASCII)
+    }
+
     # ------------------------------------------------------------ 6. boot files, BCD at the phone
     Write-Host "==> bcdboot, then the BCD points at the phone's esp/win"
     $store = "${E}:\EFI\Microsoft\Boot\BCD"
