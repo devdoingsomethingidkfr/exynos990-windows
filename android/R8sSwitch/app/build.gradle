@@ -1,0 +1,32 @@
+plugins { id "com.android.application" }
+
+android {
+    namespace "io.r8swoa.switcher"
+    compileSdk 34
+    defaultConfig {
+        applicationId "io.r8swoa.switcher"
+        minSdk 29
+        targetSdk 34
+        versionCode 1
+        versionName "1.0"
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.debug   // sideloaded: the debug key is enough
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// The app runs the same to-windows.sh as the docs: copied in at build time, one source.
+def scriptAssets = layout.buildDirectory.dir("generated/r8sAssets")
+tasks.register("copySwitchScript", Copy) {
+    from rootProject.file("../../tools/device/dualboot/to-windows.sh")
+    into scriptAssets
+}
+android.sourceSets.main.assets.srcDir(scriptAssets)
+tasks.named("preBuild") { dependsOn "copySwitchScript" }

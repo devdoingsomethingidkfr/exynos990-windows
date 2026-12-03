@@ -36,7 +36,7 @@ Android (it would ask for a reset), and the full backup is the way back.
 | From | To | How |
 |---|---|---|
 | Windows | Android | **Restart to Android** on the desktop (asks for administrator rights) |
-| Android | Windows | rooted: `su -c sh /sdcard/r8s-dualboot/to-windows.sh` |
+| Android | Windows | the "Windows" app or quick settings tile (`Install-SwitchApp.ps1`; KernelSU Next: allow it as Superuser), or rooted: `su -c sh /sdcard/r8s-dualboot/to-windows.sh` |
 | TWRP | either | `.\Switch-Os.ps1 -To windows` / `-To android` |
 
 Windows driver updates no longer need a reinstall: `Push-Drivers.ps1` from TWRP, then the

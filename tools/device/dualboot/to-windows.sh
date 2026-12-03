@@ -3,7 +3,7 @@
 # Writes the Windows UEFI (Mu.img, next to this script) to boot, erases Samsung's hypervisor
 # (uh: Windows can't start with it), checks both, restarts. Android's own boot and uh are kept
 # on the PC and in Windows; "Restart to Android" in Windows puts them back.
-D=$(cd "$(dirname "$0")" && pwd)
+D=${1:-$(cd "$(dirname "$0")" && pwd)}   # Mu.img's folder: the argument, else next to this script
 [ "$(id -u)" = 0 ] || { echo "Needs root: su -c sh $0"; exit 1; }
 [ -f "$D/Mu.img" ] || { echo "No $D/Mu.img"; exit 1; }
 [ -b /dev/block/by-name/win ] || { echo "This phone isn't set up for dual boot (no 'win' partition)."; exit 1; }
