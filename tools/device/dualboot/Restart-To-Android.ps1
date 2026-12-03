@@ -18,6 +18,31 @@ $boot = Join-Path $PSScriptRoot "android-boot.img"
 $uh = Join-Path $PSScriptRoot "android-uh.img"
 if (-not (Test-Path $boot) -or -not (Test-Path $uh)) { Fail "android-boot.img / android-uh.img are missing next to this script." }
 
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class R8sVol {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string n, uint a, uint s, IntPtr sa, uint c, uint f, IntPtr t);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle h, uint code, IntPtr i, uint il, IntPtr o, uint ol, out uint r, IntPtr ov);
+    // Lock and dismount a volume so the disk can be written under it; keep the handle open while writing.
+    public static SafeFileHandle Lock(string path) {
+        SafeFileHandle h = CreateFileW(path, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (h.IsInvalid) return null;
+        uint r;
+        DeviceIoControl(h, 0x00090018, IntPtr.Zero, 0, IntPtr.Zero, 0, out r, IntPtr.Zero);   // FSCTL_LOCK_VOLUME
+        DeviceIoControl(h, 0x00090020, IntPtr.Zero, 0, IntPtr.Zero, 0, out r, IntPtr.Zero);   // FSCTL_DISMOUNT_VOLUME
+        return h;
+    }
+    public static int Diff(byte[] a, byte[] b, int n) {
+        for (int i = 0; i < n; i++) if (a[i] != b[i]) return i;
+        return -1;
+    }
+}
+"@
+
 function Open-Disk([int]$N, [string]$Access) {
     return New-Object IO.FileStream("\\.\PhysicalDrive$N", [IO.FileMode]::Open, [IO.FileAccess]$Access, [IO.FileShare]::ReadWrite, 4096, [IO.FileOptions]::WriteThrough)
 }
@@ -71,14 +96,26 @@ function Write-Part([string]$Name, [string]$Image) {
         try { $tail = Read-At $fs ($p.First * $ss + $len - $ss) $ss } finally { $fs.Dispose() }
         [Array]::Copy($tail, $data.Length % $ss, $buf, $data.Length, $len - $data.Length)
     }
+    # Windows sees the partition as a (hidden, RAW) volume: lock and dismount it, or the write is refused.
+    $locks = @()
+    foreach ($q in Get-Partition -DiskNumber $target.Number -ErrorAction SilentlyContinue) {
+        if ([int64]$q.Offset -ne $p.First * $ss) { continue }
+        foreach ($ap in @($q.AccessPaths) | Where-Object { $_ -like "\\?\Volume*" }) {
+            $h = [R8sVol]::Lock($ap.TrimEnd("\"))
+            if ($h) { $locks += $h }
+        }
+    }
     $fs = Open-Disk $target.Number "ReadWrite"
     try {
         [void]$fs.Seek($p.First * $ss, "Begin")
         $fs.Write($buf, 0, $len)
         $fs.Flush($true)
         $back = Read-At $fs ($p.First * $ss) $len
-    } finally { $fs.Dispose() }
-    for ($i = 0; $i -lt $data.Length; $i++) { if ($back[$i] -ne $data[$i]) { throw "$Name didn't verify at byte $i." } }
+    } catch {
+        throw "$Name : $($_.Exception.Message)"
+    } finally { $fs.Dispose(); foreach ($h in $locks) { $h.Dispose() } }
+    $at = [R8sVol]::Diff($back, $data, $data.Length)
+    if ($at -ge 0) { throw "$Name didn't verify at byte $at." }
 }
 
 $answer = [System.Windows.MessageBox]::Show("Restart the phone into Android now?`n`nSave your work first: Windows restarts right away.", "Restart to Android", "YesNo", "Question")

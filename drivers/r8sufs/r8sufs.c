@@ -17,7 +17,8 @@
  * project's Exynos9810Ufs driver).
  *
  * Only UFS LUN 0 (the main user LUN, holding the GPT with esp/win) is exposed. Commands are
- * allow-listed. WRITEs are allowed only inside the GPT partitions named "esp" and "win"; the
+ * allow-listed. WRITEs are allowed only inside the GPT partitions named "esp" and "win" (and, for
+ * dual boot's "Restart to Android", "boot" and "uh" when a "win" partition exists); the
  * table is read on the first command. Anything else that could change the device (FORMAT, WRITE
  * BUFFER, MODE SELECT, SECURITY PROTOCOL OUT, writes elsewhere) is refused with ILLEGAL REQUEST /
  * DATA PROTECT. START STOP UNIT, VERIFY and UNMAP are answered without reaching the device.
@@ -126,7 +127,7 @@ typedef struct _UCD {
 #define OP_SERVICE_IN16     0x9E            /* READ CAPACITY(16) */
 #define OP_REPORT_LUNS      0xA0
 
-#define MAX_RANGES          4
+#define MAX_RANGES          8
 
 typedef struct _RANGE {
     ULONGLONG First, Last;      /* inclusive, logical blocks */
@@ -457,6 +458,9 @@ HideEntries(PADAPTER A, PUCHAR P, ULONG Bytes)
             continue;
         }
         attr = Le64(e + 48) | GPT_ATTR_HIDE;
+        if (NameIs(e, "boot") || NameIs(e, "uh")) {
+            attr &= ~(1ULL << 60);          /* writable for "Restart to Android" (still hidden, no letter) */
+        }
         for (k = 0; k < 8; k++) {
             e[48 + k] = (UCHAR)(attr >> (8 * k));
         }
@@ -550,16 +554,20 @@ ReadGpt(PADAPTER A)
             }
         }
     }
-    for (i = 0; i < count && A->RangeCount < MAX_RANGES; i++) {
-        const UCHAR *e = A->Bounce + i * size;
-        const UCHAR *name = e + 56;         /* UTF-16LE */
-        BOOLEAN esp = name[0] == 'e' && name[1] == 0 && name[2] == 's' && name[3] == 0 && name[4] == 'p' && name[5] == 0 && name[6] == 0 && name[7] == 0;
-        BOOLEAN win = name[0] == 'w' && name[1] == 0 && name[2] == 'i' && name[3] == 0 && name[4] == 'n' && name[5] == 0 && name[6] == 0 && name[7] == 0;
+    {
+        BOOLEAN dual = FALSE;
 
-        if (esp || win) {
-            A->Range[A->RangeCount].First = Le64(e + 32);
-            A->Range[A->RangeCount].Last = Le64(e + 40);
-            A->RangeCount++;
+        for (i = 0; i < count; i++) {
+            dual |= NameIs(A->Bounce + i * size, "win");
+        }
+        for (i = 0; i < count && A->RangeCount < MAX_RANGES; i++) {
+            const UCHAR *e = A->Bounce + i * size;
+
+            if (NameIs(e, "esp") || NameIs(e, "win") || (dual && (NameIs(e, "boot") || NameIs(e, "uh")))) {
+                A->Range[A->RangeCount].First = Le64(e + 32);
+                A->Range[A->RangeCount].Last = Le64(e + 40);
+                A->RangeCount++;
+            }
         }
     }
     Say(A, "[ufs] gpt: block size %u, %u writable ranges", A->BlockSize, A->RangeCount);
