@@ -33,3 +33,17 @@ AA64PFR0/1, DFR0, ISAR0/1, MMFR0-2, CTR, DCZID, CLIDR) and, for every core start
 the registers that differ. Windows reads the boot core's features and assumes every
 core has them, so a feature the A55 has and the M5 lacks (an ISAR0/ISAR1/MMFR
 difference) would explain a crash on the M5.
+
+## Results so far (S20 FE, 2026-12-03)
+
+All 8 cores start and park. With all 8 handed over, Windows stops at once with
+MULTIPROCESSOR_CONFIGURATION_NOT_SUPPORTED (0x3E). The report: the A76s already differ
+from the A55 boot core (PFR0, PFR1, MMFR2, CTR L1Ip) and Windows accepts them. The M5s
+(MIDR 0x531F0040, implementer Samsung) have more on top: pointer authentication and
+more in ISAR0/ISAR1 (superset), but less HPDS in MMFR1, a different CLIDR (LoUU/LoUIS 1),
+trace in DFR0, and they sit in their own cluster (MPIDR_EL1 Aff2 = 1).
+
+Next try: `8 real once` also gives the MADT the cores' own MPIDR values (the MADT
+numbers them 0x0-0x5, 0x100, 0x101; the cores read 0x81000n00 and 0x8101nn00), in case
+Windows trips over the topology rather than the features. ID registers can't be
+changed from EL1; presenting a common feature set would need code at EL2.

@@ -99,6 +99,7 @@ STATIC EFI_EVENT  mReadyToBootEvent;
 STATIC BOOLEAN    mDone;
 STATIC CHAR8      mLog[8192];
 STATIC UINT32     mMask = R8S_PARK_MASK;
+STATIC BOOLEAN    mRealMpidr;               // "real" in r8s-cores.cfg: MADT MPIDRs = what the cores read
 STATIC UINT64     mBootIds[ID_COUNT];
 
 STATIC CONST CHAR8  *mIdNames[ID_COUNT] = {
@@ -299,7 +300,8 @@ ReadCoresConfig (
     Mask = 0x3E;
   }
 
-  Once = (AsciiStrStr (Buf, "once") != NULL);
+  Once       = (AsciiStrStr (Buf, "once") != NULL);
+  mRealMpidr = (AsciiStrStr (Buf, "real") != NULL);
   if (Mask != 0) {
     mMask = Mask & 0xFFFE;
   }
@@ -501,6 +503,10 @@ ParkSecondaries (
           ParkLog ("GICC %u MPIDR 0x%lx: parked at 0x%lx after %u ms, MPIDR_EL1 0x%lx\n", (UINT32)Index, Mpidr,
             Page, (UINT32)(Waited / 1000), Rd64 (Page + MB_MPIDR));
           WriteUnaligned32 ((UINT32 *)(G + GICC_PARK_VERSION), 1);
+          if (mRealMpidr) {
+            WriteUnaligned64 ((UINT64 *)(G + GICC_MPIDR), Rd64 (Page + MB_MPIDR) & 0xFF00FFFFFFULL);
+          }
+
           WriteUnaligned64 ((UINT64 *)(G + GICC_PARKED_ADDR), Page);
           Parked++;
         }
@@ -521,6 +527,16 @@ ParkSecondaries (
 
   Madt->Checksum = 0;
   Madt->Checksum = CalculateCheckSum8 ((UINT8 *)Madt, Madt->Length);
+  if (mRealMpidr) {
+    //
+    // The MADT numbers the cores 0x0-0x5, 0x100, 0x101 (Aff0 = core), while the cores
+    // themselves read 0x81000n00 / 0x8101nn00 (MT set, core in Aff1, the M5 cluster in
+    // Aff2): with "real", the MADT gets the cores' own values (affinity bits only).
+    //
+    WriteUnaligned64 ((UINT64 *)(Gicc[Boot] + GICC_MPIDR), ArmReadMpidr () & 0xFF00FFFFFFULL);
+    ParkLog ("real: MADT MPIDRs set to the cores' MPIDR_EL1 affinity values\n");
+  }
+
   ParkLog ("%u core(s) parked, Windows sees %u\n", (UINT32)Parked, (UINT32)(Parked + 1));
   WriteLogFile (Root);
   if (Root != NULL) {
