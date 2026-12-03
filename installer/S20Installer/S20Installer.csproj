@@ -13,7 +13,6 @@
     <Version>0.1.0</Version>
     <Product>exynos990-windows installer</Product>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
-    <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
 
   <ItemGroup>
