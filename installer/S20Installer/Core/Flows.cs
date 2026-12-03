@@ -103,7 +103,7 @@ public abstract class FlowBase
 
     protected async Task<bool> InState(CancellationToken ct, params string[] s)
     {
-        try { return s.Contains(await Adb.StateAsync(ct)); } catch { return false; }
+        try { var st = await Adb.StateAsync(ct); return Array.IndexOf(s, st) >= 0; } catch { return false; }
     }
 
     /// <summary>Phone connected over adb (Android or TWRP), authorized; identifies it.</summary>
