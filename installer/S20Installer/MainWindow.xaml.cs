@@ -181,6 +181,7 @@ public partial class MainWindow : Window, IUi
 
     async void InstallStart_Click(object s, RoutedEventArgs e)
     {
+        if (!ConfirmWorkFolder()) return;
         var flow = new InstallFlow(_log, this, CurrentOptions(), _manifest);
         InstallSteps.ItemsSource = flow.Steps;
         await RunFlow(flow.RunAsync, InstallProgress, "Install");
@@ -196,6 +197,23 @@ public partial class MainWindow : Window, IUi
         var flow = new RestoreFlow(_log, this, CurrentOptions(), _manifest);
         RestoreSteps.ItemsSource = flow.Steps;
         await RunFlow(flow.RunAsync, RestoreProgress, "Restore");
+    }
+
+    /// <summary>Say which drive the ~80 GB go to before anything is written there.</summary>
+    bool ConfirmWorkFolder()
+    {
+        var root = WorkRootBox.Text.Trim();
+        if (root.Length == 0) return false;
+        DriveInfo d;
+        try { d = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(root))!); } catch { return true; }
+        if (!d.IsReady) { MessageBox.Show(this, $"Drive {d.Name} isn't ready. Pick another work folder."); return false; }
+        var label = string.IsNullOrEmpty(d.VolumeLabel) ? "no label" : d.VolumeLabel;
+        return MessageBox.Show(this,
+            $"The app will put its downloads, your phone's backup and the Windows image (about 80 GB) in:\n\n{root}\n\n" +
+            $"Drive {d.Name} ({label}, {d.DriveFormat}), {d.AvailableFreeSpace >> 30} GB free of {d.TotalSize >> 30} GB.\n\n" +
+            "It only creates files in that folder. Use a healthy internal drive: a failing or loosely connected disk can drop out " +
+            "during the long writes. Continue with this folder?",
+            "Work folder", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes;
     }
 
     void Stop_Click(object s, RoutedEventArgs e)
