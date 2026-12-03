@@ -67,7 +67,7 @@ jobs:
             $data = [byte[]]$v2.Clone(); if ($damage) { $data[5100 - 4096 + 48 + 10] = $data[5100 - 4096 + 48 + 10] -bxor 1 }
             $j = New-R8sJob "t" "dump" "x" (Join-Path $env:RUNNER_TEMP "v2.r8s")
             $ok = $true
-            try { [void]$recv.Invoke($null, @([IO.Stream](New-Object IO.MemoryStream(,$data)), $j)) } catch { $ok = $false; $msg = $_.Exception.GetBaseException().Message }
+            try { [void]$recv.Invoke($null, [object[]]@([IO.Stream](New-Object IO.MemoryStream(,$data)), $j.psobject.BaseObject)) } catch { $ok = $false; $msg = $_.Exception.GetBaseException().Message }
             if ($damage) { if ($ok) { throw "ReceiveDump accepted a damaged stream" } else { Write-Host "damaged stream rejected: $msg" } }
             elseif (-not $ok -or $j.Digest -ne "d6b0a463c5e6507e" -or $j.NonZero -ne 8192 -or $j.Total -ne 70000) { throw "ReceiveDump wrong: $ok $msg $($j.Digest) $($j.NonZero) $($j.Total)" }
           }
