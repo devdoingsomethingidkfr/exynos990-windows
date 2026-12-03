@@ -38,6 +38,10 @@
   ArmSmcLib
   TimerLib
   CacheMaintenanceLib
+  MemoryAllocationLib
+
+[Protocols]
+  gEfiSimpleFileSystemProtocolGuid
 
 [Guids]
   gEfiAcpi20TableGuid

@@ -1038,7 +1038,7 @@ ShowParkLog (
   )
 {
   STATIC EFI_GUID  ParkGuid = { 0x6F2B8E57, 0x3C41, 0x4D9A, { 0xB1, 0xE0, 0x7A, 0x5C, 0x93, 0xD2, 0xF4, 0xA8 } };
-  CHAR8            Buf[2049];
+  STATIC CHAR8     Buf[8193];
   UINTN            Size = sizeof (Buf) - 1;
 
   if (EFI_ERROR (gRT->GetVariable (L"R8sPark", &ParkGuid, NULL, &Size, Buf))) {

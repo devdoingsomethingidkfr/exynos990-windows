@@ -24,7 +24,15 @@
   R8S_PARK_MASK: bit n = n-th GICC in the MADT. Default 0x3E: the three other
   Cortex-A55s and the two Cortex-A76s. The two Mongoose M5 cores (GICC 6, 7) are
   left out: on the 9820 the big Mongoose cores start but Windows dies once it
-  uses them. Build with -D R8S_PARK_MASK=0xFE to try them.
+  uses them. To try them without rebuilding, put \r8s-cores.cfg on the ESP
+  (Set-Cores.ps1): "8" (mask 0xFE), "6" (0x3E) or a hex mask, optionally followed
+  by "once": the file is then deleted as it is read, so if Windows dies on those
+  cores the next boot is back to the default.
+
+  Each started core records its ID registers in its mailbox before the alive mark;
+  the log lists the boot core's and, for every other core, those that differ (a
+  feature the boot core has and another core lacks is a likely reason for Windows
+  to die on that core). The log also goes to \r8s-park.txt on the ESP.
 
   What happened is kept in the volatile variable R8sPark (gR8sParkVarGuid, text),
   which R8sDiag prints, and in DEBUG output.
@@ -44,6 +52,9 @@
 #include <Library/ArmSmcLib.h>
 #include <Library/TimerLib.h>
 #include <Library/CacheMaintenanceLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Protocol/SimpleFileSystem.h>
+#include <Guid/FileInfo.h>
 #include <Guid/Acpi.h>
 #include <Guid/EventGroup.h>
 #include <IndustryStandard/Acpi.h>
@@ -71,6 +82,10 @@
 #define PARK_WAIT_US        2000000
 #define PARK_WAIT_STEP_US   1000
 
+#define MB_IDS              0xF00
+#define ID_COUNT            13
+
+extern VOID   R8sParkIdRegs (UINT64 *Out);
 extern UINT8  R8sParkStub[];
 extern UINT8  R8sParkStubEnd[];
 
@@ -81,7 +96,13 @@ STATIC EFI_GUID  gR8sParkVarGuid = { 0x6F2B8E57, 0x3C41, 0x4D9A, { 0xB1, 0xE0, 0
 
 STATIC EFI_EVENT  mReadyToBootEvent;
 STATIC BOOLEAN    mDone;
-STATIC CHAR8      mLog[2048];
+STATIC CHAR8      mLog[8192];
+STATIC UINT32     mMask = R8S_PARK_MASK;
+STATIC UINT64     mBootIds[ID_COUNT];
+
+STATIC CONST CHAR8  *mIdNames[ID_COUNT] = {
+  "MIDR", "REVIDR", "PFR0", "PFR1", "DFR0", "ISAR0", "ISAR1", "MMFR0", "MMFR1", "MMFR2", "CTR", "DCZID", "CLIDR"
+};
 STATIC UINTN      mLogLen;
 
 STATIC
@@ -154,6 +175,156 @@ FindTable (
   return NULL;
 }
 
+//
+// The ESP: the FAT file system with \EFI on it (the first one, if several).
+//
+STATIC
+EFI_FILE_PROTOCOL *
+OpenEspRoot (
+  VOID
+  )
+{
+  EFI_HANDLE                       *Handles;
+  UINTN                            Count, Index;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
+  EFI_FILE_PROTOCOL                *Root, *Dir;
+
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles))) {
+    return NULL;
+  }
+
+  for (Index = 0; Index < Count; Index++) {
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) ||
+        EFI_ERROR (Fs->OpenVolume (Fs, &Root)))
+    {
+      continue;
+    }
+
+    if (!EFI_ERROR (Root->Open (Root, &Dir, L"\\EFI", EFI_FILE_MODE_READ, 0))) {
+      Dir->Close (Dir);
+      FreePool (Handles);
+      return Root;
+    }
+
+    Root->Close (Root);
+  }
+
+  FreePool (Handles);
+  return NULL;
+}
+
+//
+// \r8s-cores.cfg: "8", "6" or a hex mask ("0xFE"), then optionally "once".
+//
+STATIC
+VOID
+ReadCoresConfig (
+  IN EFI_FILE_PROTOCOL  *Root
+  )
+{
+  EFI_FILE_PROTOCOL  *F;
+  CHAR8              Buf[64];
+  UINTN              Size = sizeof (Buf) - 1, i;
+  UINT32             Mask = 0;
+  BOOLEAN            Once;
+
+  if ((Root == NULL) || EFI_ERROR (Root->Open (Root, &F, L"\\r8s-cores.cfg", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0))) {
+    return;
+  }
+
+  ZeroMem (Buf, sizeof (Buf));
+  if (EFI_ERROR (F->Read (F, &Size, Buf))) {
+    Size = 0;
+  }
+
+  Buf[Size] = 0;
+  for (i = 0; Buf[i] != 0; i++) {
+    if ((Buf[i] >= 'A') && (Buf[i] <= 'Z')) {
+      Buf[i] = (CHAR8)(Buf[i] - 'A' + 'a');
+    } else if ((Buf[i] == '\r') || (Buf[i] == '\n') || (Buf[i] == '\t')) {
+      Buf[i] = ' ';
+    }
+  }
+
+  i = 0;
+  while ((Buf[i] == ' ') || (Buf[i] == '\t') || (Buf[i] == '\r') || (Buf[i] == '\n') || ((UINT8)Buf[i] >= 0x80)) {
+    i++;                                    // spaces, a UTF-8 BOM
+  }
+
+  if ((Buf[i] == '0') && (Buf[i + 1] == 'x')) {
+    Mask = (UINT32)AsciiStrHexToUintn (Buf + i);
+  } else if ((Buf[i] == '8') && ((Buf[i + 1] < '0') || (Buf[i + 1] > '9'))) {
+    Mask = 0xFE;
+  } else if ((Buf[i] == '6') && ((Buf[i + 1] < '0') || (Buf[i + 1] > '9'))) {
+    Mask = 0x3E;
+  }
+
+  Once = (AsciiStrStr (Buf, "once") != NULL);
+  if (Mask != 0) {
+    mMask = Mask & 0xFFFE;
+  }
+
+  ParkLog ("r8s-cores.cfg: \"%a\" -> mask 0x%x%a\n", Buf + i, mMask, Once ? " (once: file deleted)" : "");
+  if (Once) {
+    F->Delete (F);                          // closes it too
+  } else {
+    F->Close (F);
+  }
+
+  Root->Flush (Root);
+}
+
+STATIC
+VOID
+WriteLogFile (
+  IN EFI_FILE_PROTOCOL  *Root
+  )
+{
+  EFI_FILE_PROTOCOL  *F;
+  UINTN              Size = mLogLen;
+
+  if (Root == NULL) {
+    return;
+  }
+
+  if (!EFI_ERROR (Root->Open (Root, &F, L"\\r8s-park.txt", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0))) {
+    F->Delete (F);                          // start a new file, not overwrite part of the old one
+  }
+
+  if (!EFI_ERROR (Root->Open (Root, &F, L"\\r8s-park.txt", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0))) {
+    F->Write (F, &Size, mLog);
+    F->Close (F);
+  }
+
+  Root->Flush (Root);
+}
+
+STATIC
+VOID
+LogIds (
+  IN UINTN   Index,
+  IN UINT64  *Ids
+  )
+{
+  UINTN  k, Diffs = 0;
+
+  for (k = 1; k < ID_COUNT; k++) {
+    if (Ids[k] != mBootIds[k]) {
+      if (Diffs++ == 0) {
+        ParkLog ("  GICC %u MIDR 0x%lx differs from the boot core:", (UINT32)Index, Ids[0]);
+      }
+
+      ParkLog (" %a 0x%lx (boot 0x%lx)", mIdNames[k], Ids[k], mBootIds[k]);
+    }
+  }
+
+  if (Diffs == 0) {
+    ParkLog ("  GICC %u MIDR 0x%lx: other ID registers as on the boot core", (UINT32)Index, Ids[0]);
+  }
+
+  ParkLog ("\n");
+}
+
 STATIC
 VOID
 ParkSecondaries (
@@ -171,11 +342,29 @@ ParkSecondaries (
   UINTN                        Waited;
   BOOLEAN                      Ok;
 
-  ParkLog ("mask=0x%x stub=%u B\n", R8S_PARK_MASK, (UINT32)StubSize);
+  EFI_FILE_PROTOCOL            *Root;
+  UINT64                       Ids[ID_COUNT];
+  UINTN                        k;
+
+  Root = OpenEspRoot ();
+  ReadCoresConfig (Root);
+  R8sParkIdRegs (mBootIds);
+  ParkLog ("mask=0x%x (built-in 0x%x) stub=%u B, ESP %a\n", mMask, R8S_PARK_MASK, (UINT32)StubSize, Root != NULL ? "found" : "not found");
+  ParkLog ("boot core:");
+  for (k = 0; k < ID_COUNT; k++) {
+    ParkLog (" %a 0x%lx", mIdNames[k], mBootIds[k]);
+  }
+
+  ParkLog ("\n");
 
   Madt = FindTable (EFI_ACPI_6_3_MULTIPLE_APIC_DESCRIPTION_TABLE_SIGNATURE);
   if (Madt == NULL) {
     ParkLog ("no MADT installed: nothing done\n");
+    WriteLogFile (Root);
+    if (Root != NULL) {
+      Root->Close (Root);
+    }
+
     return;
   }
 
@@ -227,7 +416,7 @@ ParkSecondaries (
     Mpidr = ReadUnaligned64 ((UINT64 *)(G + GICC_MPIDR));
     Ok    = FALSE;
 
-    if ((R8S_PARK_MASK & (1u << Index)) != 0) {
+    if ((mMask & (1u << Index)) != 0) {
       Page   = 0xFFFFFFFF;
       Status = gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType, 1, &Page);
       if (EFI_ERROR (Status)) {
@@ -254,6 +443,12 @@ ParkSecondaries (
           MicroSecondDelay (PARK_WAIT_STEP_US);
         }
 
+        if (Rd32 (Page + MB_MARK) == PARK_MARK) {
+          InvalidateDataCacheRange ((VOID *)(UINTN)(Page + MB_IDS), ID_COUNT * sizeof (UINT64));
+          CopyMem (Ids, (VOID *)(UINTN)(Page + MB_IDS), sizeof (Ids));
+          LogIds (Index, Ids);
+        }
+
         if ((INTN)Smc.Arg0 != 0) {
           ParkLog ("GICC %u MPIDR 0x%lx: CPU_ON -> %d\n", (UINT32)Index, Mpidr, (INT32)Smc.Arg0);
         } else if (Rd32 (Page + MB_MARK) != PARK_MARK) {
@@ -278,7 +473,7 @@ ParkSecondaries (
       // A core whose CPU_ON succeeded but never marked is left as it is.
       //
       WriteUnaligned32 ((UINT32 *)(G + GICC_FLAGS), ReadUnaligned32 ((UINT32 *)(G + GICC_FLAGS)) & ~1u);
-      if ((R8S_PARK_MASK & (1u << Index)) == 0) {
+      if ((mMask & (1u << Index)) == 0) {
         ParkLog ("GICC %u MPIDR 0x%lx: not in the mask, disabled\n", (UINT32)Index, Mpidr);
       }
     }
@@ -287,6 +482,10 @@ ParkSecondaries (
   Madt->Checksum = 0;
   Madt->Checksum = CalculateCheckSum8 ((UINT8 *)Madt, Madt->Length);
   ParkLog ("%u core(s) parked, Windows sees %u\n", (UINT32)Parked, (UINT32)(Parked + 1));
+  WriteLogFile (Root);
+  if (Root != NULL) {
+    Root->Close (Root);
+  }
 }
 
 STATIC

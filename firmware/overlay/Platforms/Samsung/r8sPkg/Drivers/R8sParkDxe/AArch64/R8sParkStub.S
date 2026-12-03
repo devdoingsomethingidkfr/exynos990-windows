@@ -14,6 +14,7 @@
 //   +0x000 UINT32 ProcessorId   written by the OS (firmware sets 0xFFFFFFFF)
 //   +0x008 UINT64 JumpAddress   written by the OS; 0 = keep waiting
 //   +0x800        this stub
+//   +0xF00 UINT64[13]           the core's ID registers (R8sParkIdRegs order), before the mark
 //   +0xFE0 UINT32 0x5A5ABEEF    alive mark, written by the core itself
 //   +0xFE8 UINT64 CurrentEL     as the core sees it (EL1 = 0x4)
 //   +0xFF0 UINT64 MPIDR_EL1     as the core sees it
@@ -33,10 +34,48 @@
 
 #include <AsmMacroLib.h>
 
+// The ID registers that tell cores apart (and that Windows reads on the boot core
+// and assumes for all): MIDR, REVIDR, AA64PFR0/1, AA64DFR0, AA64ISAR0/1,
+// AA64MMFR0/1/2, CTR_EL0, DCZID_EL0, CLIDR_EL1. Generic encodings: every assembler.
+.macro DUMP_ID_REGS base, off, tmp
+  mrs   \tmp, s3_0_c0_c0_0
+  str   \tmp, [\base, #(\off + 0x00)]
+  mrs   \tmp, s3_0_c0_c0_6
+  str   \tmp, [\base, #(\off + 0x08)]
+  mrs   \tmp, s3_0_c0_c4_0
+  str   \tmp, [\base, #(\off + 0x10)]
+  mrs   \tmp, s3_0_c0_c4_1
+  str   \tmp, [\base, #(\off + 0x18)]
+  mrs   \tmp, s3_0_c0_c5_0
+  str   \tmp, [\base, #(\off + 0x20)]
+  mrs   \tmp, s3_0_c0_c6_0
+  str   \tmp, [\base, #(\off + 0x28)]
+  mrs   \tmp, s3_0_c0_c6_1
+  str   \tmp, [\base, #(\off + 0x30)]
+  mrs   \tmp, s3_0_c0_c7_0
+  str   \tmp, [\base, #(\off + 0x38)]
+  mrs   \tmp, s3_0_c0_c7_1
+  str   \tmp, [\base, #(\off + 0x40)]
+  mrs   \tmp, s3_0_c0_c7_2
+  str   \tmp, [\base, #(\off + 0x48)]
+  mrs   \tmp, s3_3_c0_c0_1
+  str   \tmp, [\base, #(\off + 0x50)]
+  mrs   \tmp, s3_3_c0_c0_7
+  str   \tmp, [\base, #(\off + 0x58)]
+  mrs   \tmp, s3_1_c0_c0_1
+  str   \tmp, [\base, #(\off + 0x60)]
+.endm
+
+// VOID R8sParkIdRegs (UINT64 Out[13]): the same registers on the calling (boot) core.
+ASM_FUNC(R8sParkIdRegs)
+  DUMP_ID_REGS x0, 0, x1
+  ret
+
 ASM_FUNC(R8sParkStub)
   adr   x1, .                       // PA of this copy (MMU off: VA == PA)
   and   x1, x1, #0xFFFFFFFFFFFFF000 // -> mailbox page
 
+  DUMP_ID_REGS x1, 0xF00, x2
   mrs   x2, CurrentEL
   str   x2, [x1, #0xFE8]
   mrs   x2, mpidr_el1
