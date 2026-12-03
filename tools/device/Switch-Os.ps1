@@ -27,7 +27,7 @@ function Write-Part([string]$Part, [string]$Image) {
     Invoke-PhoneShell "dd if=/tmp/r8s_$Part.img of=/dev/block/by-name/$Part bs=1M 2>/dev/null; sync; rm -f /tmp/r8s_$Part.img" | Out-Null
     $want = (Get-FileHash $Image -Algorithm SHA256).Hash.ToLower()
     $got = Invoke-PhoneShell "head -c $size /dev/block/by-name/$Part | sha256sum | cut -d' ' -f1"
-    if ($got -ne $want) { throw "$Part: read back $got, expected $want." }
+    if ($got -ne $want) { throw "$($Part): read back $got, expected $want." }
     Write-Host "  $Part <- $(Split-Path $Image -Leaf), verified"
 }
 
