@@ -8,12 +8,15 @@ Two drivers, both untested on hardware, both the same on all six S20 phones.
 |---|---|---|
 | Volume up | gpa0-3 | volume up (shows the volume flyout) |
 | Volume down | gpa0-4 | volume down |
-| Power | gpa2-4 | Windows key (opens Start) |
-| Power + volume down | | Ctrl+Alt+Del |
+| Power | gpa2-4 | power button (Windows does what Power Options > "When I press the power button" says) |
 
-The pins are polled every 20 ms (no interrupt). To stop the power key from acting
-as the Windows key, set `PowerKey` = 0 (DWORD) under the device's
-`Device Parameters` key and restart the device.
+The pins are polled every 20 ms (no interrupt). `PowerKey` (DWORD, under the device's
+`Device Parameters`, then restart): 2 = power button (default), 1 = Windows key, with
+power + volume down = Ctrl+Alt+Del (this makes the driver a HID keyboard, and Windows
+then stops popping the touch keyboard up by itself), 0 = nothing.
+
+Set Control Panel > Power Options > "Choose what the power buttons do" to "Turn off the
+display" (or "Shut down"): sleep isn't supported on this phone yet.
 
 Checking it: Device Manager > Human Interface Devices > "Galaxy S20 side keys".
 Its `Device Parameters` key counts presses (`Presses`, `LastKeys`: bit 0 up, 1 down, 2 power)

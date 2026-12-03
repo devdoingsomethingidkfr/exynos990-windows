@@ -10,11 +10,13 @@
  * in the ALIVE pin controller at 0x15850000 (bank stride 0x20, CON +0, DAT +4).
  * The pins are read every 20 ms; no interrupt.
  *
- * Windows sees a HID consumer control (volume up / down: the volume flyout) and a
- * HID keyboard. The power key is the Windows key by default (the Start menu
- * without a keyboard); power + volume down is Ctrl+Alt+Del (sign-in screen,
- * security options). Device Parameters\PowerKey (DWORD): 1 = Windows key
- * (default), 0 = power key does nothing on its own.
+ * Windows sees a HID consumer control (volume up / down: the volume flyout) and, for the
+ * power key, a HID system control (System Power Down: Windows does what "When I press
+ * the power button" says in the power options), as tablets' buttons do. No keyboard:
+ * Windows only pops the touch keyboard up when no hardware keyboard is attached.
+ * Device Parameters\PowerKey (DWORD): 2 = power button (default), 1 = Windows key (adds a
+ * HID keyboard: the touch keyboard then stops popping up by itself; power + volume down
+ * is Ctrl+Alt+Del), 0 = the power key does nothing.
  *
  * The page is mapped directly, not taken from _CRS: the touch driver already
  * claims the ALIVE block in its _CRS, and a second claim would conflict.
@@ -46,13 +48,14 @@
 
 #define REPORTID_CONSUMER   1
 #define REPORTID_KEYBOARD   2
+#define REPORTID_SYSTEM     3
 
 #define HID_MOD_LCTRL   0x01
 #define HID_MOD_LALT    0x04
 #define HID_MOD_LGUI    0x08
 #define HID_KEY_DELETE  0x4C
 
-static const UCHAR g_ReportDescriptor[] = {
+static const UCHAR g_DescConsumer[] = {
     0x05, 0x0C,             /* Usage Page (Consumer) */
     0x09, 0x01,             /* Usage (Consumer Control) */
     0xA1, 0x01,             /* Collection (Application) */
@@ -67,7 +70,25 @@ static const UCHAR g_ReportDescriptor[] = {
     0x95, 0x06,             /*   Report Count (6) */
     0x81, 0x03,             /*   Input (Const) */
     0xC0,                   /* End Collection */
+};
 
+static const UCHAR g_DescSystem[] = {
+    0x05, 0x01,             /* Usage Page (Generic Desktop) */
+    0x09, 0x80,             /* Usage (System Control) */
+    0xA1, 0x01,             /* Collection (Application) */
+    0x85, REPORTID_SYSTEM,  /*   Report ID */
+    0x15, 0x00,             /*   Logical Minimum (0) */
+    0x25, 0x01,             /*   Logical Maximum (1) */
+    0x75, 0x01,             /*   Report Size (1) */
+    0x95, 0x01,             /*   Report Count (1) */
+    0x09, 0x81,             /*   Usage (System Power Down) */
+    0x81, 0x02,             /*   Input (Data,Var,Abs) */
+    0x95, 0x07,             /*   Report Count (7) */
+    0x81, 0x03,             /*   Input (Const) */
+    0xC0,                   /* End Collection */
+};
+
+static const UCHAR g_DescKeyboard[] = {
     0x05, 0x01,             /* Usage Page (Generic Desktop) */
     0x09, 0x06,             /* Usage (Keyboard) */
     0xA1, 0x01,             /* Collection (Application) */
@@ -99,6 +120,11 @@ typedef struct _CONSUMER_REPORT {
     UCHAR Keys;             /* bit 0 volume up, bit 1 volume down */
 } CONSUMER_REPORT;
 
+typedef struct _SYSTEM_REPORT {
+    UCHAR ReportId;
+    UCHAR Buttons;          /* bit 0 System Power Down */
+} SYSTEM_REPORT;
+
 typedef struct _KEYBOARD_REPORT {
     UCHAR ReportId;
     UCHAR Modifiers;
@@ -107,10 +133,7 @@ typedef struct _KEYBOARD_REPORT {
 } KEYBOARD_REPORT;
 #include <poppack.h>
 
-static const HID_DESCRIPTOR g_HidDescriptor = {
-    sizeof(HID_DESCRIPTOR), 0x21, 0x0111, 0x00, 0x01,
-    { 0x22, sizeof(g_ReportDescriptor) }
-};
+
 
 typedef struct _DEVICE_CONTEXT {
     WDFDEVICE       Device;
@@ -119,6 +142,9 @@ typedef struct _DEVICE_CONTEXT {
     PKTHREAD        Thread;
     KEVENT          StopEvent;
     ULONG           PowerKey;
+    UCHAR           Desc[sizeof(g_DescConsumer) + sizeof(g_DescKeyboard) + sizeof(g_DescSystem)];
+    USHORT          DescLen;
+    UCHAR           LastSystem;
     UCHAR           LastConsumer;
     UCHAR           LastModifiers;
     UCHAR           LastKey;
@@ -209,10 +235,13 @@ Deliver(PDEVICE_CONTEXT Ctx, const VOID *Data, ULONG Size)
 static VOID
 Update(PDEVICE_CONTEXT Ctx, UCHAR Keys)
 {
-    UCHAR consumer = 0, mods = 0, key = 0;
+    UCHAR consumer = 0, mods = 0, key = 0, sys = 0;
     BOOLEAN ok = TRUE;
 
-    if ((Keys & (KEY_POWER | KEY_DOWN)) == (KEY_POWER | KEY_DOWN)) {
+    if (Ctx->PowerKey == 2 && (Keys & KEY_POWER)) {
+        sys = 1;
+    }
+    if (Ctx->PowerKey == 1 && (Keys & (KEY_POWER | KEY_DOWN)) == (KEY_POWER | KEY_DOWN)) {
         mods = HID_MOD_LCTRL | HID_MOD_LALT;        /* Ctrl+Alt+Del */
         key = HID_KEY_DELETE;
     } else {
@@ -236,7 +265,16 @@ Update(PDEVICE_CONTEXT Ctx, UCHAR Keys)
             ok = FALSE;
         }
     }
-    if (mods != Ctx->LastModifiers || key != Ctx->LastKey) {
+    if (Ctx->PowerKey == 2 && sys != Ctx->LastSystem) {
+        SYSTEM_REPORT rep = { REPORTID_SYSTEM, sys };
+
+        if (Deliver(Ctx, &rep, sizeof(rep))) {
+            Ctx->LastSystem = sys;
+        } else {
+            ok = FALSE;
+        }
+    }
+    if (Ctx->PowerKey == 1 && (mods != Ctx->LastModifiers || key != Ctx->LastKey)) {
         KEYBOARD_REPORT rep;
 
         RtlZeroMemory(&rep, sizeof(rep));
@@ -297,13 +335,23 @@ EvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    ctx->PowerKey = 1;
+    ctx->PowerKey = 2;
     if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
         RtlInitUnicodeString(&name, L"PowerKey");
-        if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)) && v <= 1) {
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)) && v <= 2) {
             ctx->PowerKey = v;
         }
         WdfRegistryClose(key);
+    }
+    /* The report descriptor: volume always; then the keyboard (Windows key) or the power button. */
+    RtlCopyMemory(ctx->Desc, g_DescConsumer, sizeof(g_DescConsumer));
+    ctx->DescLen = sizeof(g_DescConsumer);
+    if (ctx->PowerKey == 1) {
+        RtlCopyMemory(ctx->Desc + ctx->DescLen, g_DescKeyboard, sizeof(g_DescKeyboard));
+        ctx->DescLen += sizeof(g_DescKeyboard);
+    } else if (ctx->PowerKey == 2) {
+        RtlCopyMemory(ctx->Desc + ctx->DescLen, g_DescSystem, sizeof(g_DescSystem));
+        ctx->DescLen += sizeof(g_DescSystem);
     }
 
     SetValue(ctx, L"Con", (Rd32(ctx->Alive + BANK_GPA0, GPIO_CON) & 0xFF000) | ((Rd32(ctx->Alive + BANK_GPA2, GPIO_CON) >> 16) & 0xF));
@@ -386,11 +434,23 @@ EvtInternalIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t InLen
 
     switch (Code) {
     case IOCTL_HID_GET_DEVICE_DESCRIPTOR:
-        status = CopyOut(Request, &g_HidDescriptor, sizeof(g_HidDescriptor));
+    {
+        HID_DESCRIPTOR hd;
+
+        RtlZeroMemory(&hd, sizeof(hd));
+        hd.bLength = sizeof(HID_DESCRIPTOR);
+        hd.bDescriptorType = 0x21;
+        hd.bcdHID = 0x0111;
+        hd.bCountry = 0;
+        hd.bNumDescriptors = 1;
+        hd.DescriptorList[0].bReportType = 0x22;
+        hd.DescriptorList[0].wReportLength = ctx->DescLen;
+        status = CopyOut(Request, &hd, sizeof(hd));
+    }
         break;
 
     case IOCTL_HID_GET_REPORT_DESCRIPTOR:
-        status = CopyOut(Request, g_ReportDescriptor, sizeof(g_ReportDescriptor));
+        status = CopyOut(Request, ctx->Desc, ctx->DescLen);
         break;
 
     case IOCTL_HID_GET_DEVICE_ATTRIBUTES: {
