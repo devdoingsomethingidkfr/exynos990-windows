@@ -54,6 +54,7 @@
 #include <Library/CacheMaintenanceLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Protocol/SimpleFileSystem.h>
+#include <Protocol/BlockIo.h>
 #include <Guid/FileInfo.h>
 #include <Guid/Acpi.h>
 #include <Guid/EventGroup.h>
@@ -180,7 +181,46 @@ FindTable (
 //
 STATIC
 EFI_FILE_PROTOCOL *
+FindEspRoot (
+  VOID
+  );
+
+//
+// At ReadyToBoot of a direct Windows boot, the boot manager may not have connected
+// every partition yet: if no file system has \EFI, connect all block devices and look
+// again.
+//
+STATIC
+EFI_FILE_PROTOCOL *
 OpenEspRoot (
+  VOID
+  )
+{
+  EFI_FILE_PROTOCOL  *Root;
+  EFI_HANDLE         *Handles;
+  UINTN              Count, Index;
+
+  Root = FindEspRoot ();
+  if (Root != NULL) {
+    return Root;
+  }
+
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles))) {
+    for (Index = 0; Index < Count; Index++) {
+      gBS->ConnectController (Handles[Index], NULL, NULL, TRUE);
+    }
+
+    FreePool (Handles);
+  }
+
+  Root = FindEspRoot ();
+  ParkLog ("ESP %a after connecting the block devices\n", Root != NULL ? "found" : "still not found");
+  return Root;
+}
+
+STATIC
+EFI_FILE_PROTOCOL *
+FindEspRoot (
   VOID
   )
 {
