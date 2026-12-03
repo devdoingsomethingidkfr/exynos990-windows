@@ -144,14 +144,20 @@ $kept = @()
 foreach ($p in $parts) {
     foreach ($old in "$($p.Name).img.gz", "$($p.Name).sparse") { Remove-Item (Join-Path $dest $old) -ErrorAction SilentlyContinue }
     $count = [int][math]::Ceiling($p.Size / $PartBytes)
+    $pp = @()
     for ($k = 0; $k -lt $count; $k++) {
         $start = [int64]$k * $PartBytes
         $len = [math]::Min($PartBytes, $p.Size - $start)
         $file = if ($count -eq 1) { "$($p.Name).r8s" } else { "$($p.Name).$k.r8s" }
-        if ($done.ContainsKey($file) -and [int64]$done[$file].Start -eq $start -and [int64]$done[$file].Length -eq $len) {
-            $kept += $done[$file]; continue
-        }
-        $jobs += New-R8sJob $file "dump" "/tmp/r8s-sparse dump $($p.Node) $ChunkKB $start $len" (Join-Path $dest $file) $start $len
+        $pp += [pscustomobject]@{ File = $file; Start = $start; Len = $len }
+    }
+    # Resume whole partitions only: parts of one partition saved on both sides of an Android
+    # boot (the phone may have been started in between) would not fit together.
+    $all = @($pp | Where-Object { $done.ContainsKey($_.File) -and [int64]$done[$_.File].Start -eq $_.Start -and [int64]$done[$_.File].Length -eq $_.Len })
+    if ($all.Count -eq $pp.Count) { foreach ($x in $pp) { $kept += $done[$x.File] }; continue }
+    if ($all.Count -gt 0) { Write-Host "  $($p.Name): only $($all.Count) of $($pp.Count) parts were saved last time; saving it again from the start" }
+    foreach ($x in $pp) {
+        $jobs += New-R8sJob $x.File "dump" "/tmp/r8s-sparse dump $($p.Node) $ChunkKB $($x.Start) $($x.Len)" (Join-Path $dest $x.File) $x.Start $x.Len
     }
 }
 $jobs = @($jobs | Sort-Object Length -Descending)
