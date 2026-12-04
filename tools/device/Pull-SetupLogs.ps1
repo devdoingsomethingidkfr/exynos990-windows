@@ -17,9 +17,9 @@ New-Item -ItemType Directory -Force -Path $Out | Out-Null
 
 $m = Invoke-PhoneShell ("umount /tmp/w 2>/dev/null; mkdir -p /tmp/w; " +
     "if mount -t ntfs3 -o ro /dev/block/by-name/win /tmp/w 2>/dev/null; then echo ntfs3; " +
+    "elif [ -x /system/bin/mount.ntfs ] && /system/bin/mount.ntfs -o ro /dev/block/by-name/win /tmp/w 2>/dev/null; then echo ntfs-3g; " +
     "elif mount -t ntfs -o ro /dev/block/by-name/win /tmp/w 2>/dev/null; then echo ntfs; " +
-    "elif ntfs-3g -o ro /dev/block/by-name/win /tmp/w 2>/dev/null; then echo ntfs-3g; " +
-    "else echo none; cat /proc/filesystems | grep -i ntfs; which ntfs-3g; fi")
+    "else echo none; cat /proc/filesystems | grep -i ntfs || true; command -v /system/bin/mount.ntfs || true; fi")
 Write-Host "mount: $m"
 if ($m -match '^none') { throw "TWRP can't mount NTFS here: $m" }
 
@@ -52,3 +52,4 @@ try {
     Invoke-PhoneShell "umount /tmp/w 2>/dev/null; true" | Out-Null
 }
 Write-Host "`nSaved to $Out" -ForegroundColor Green
+
