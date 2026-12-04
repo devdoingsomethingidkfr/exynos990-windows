@@ -573,7 +573,9 @@ PcieReadEndpoint (
   VOID
   )
 {
-  UINT32  i, Id, v;
+  UINT32  i, Id, v, CapOff, CapHdr, CapId, CapNext, CapCtl, Cmd;
+  UINT32  Bar0, Bar1, Mask0, Mask1;
+  UINT64  BarMask, BarSize;
 
   v = R32 (PCIE_DBI + DBI_LINK_CTRL_STAT);
   Log (L"  link: GEN%d x%d\n", (v >> 16) & 0xF, (v >> 20) & 0x3F);
@@ -657,6 +659,56 @@ PcieReadEndpoint (
   gBS->Stall (100);
   Log (L"  CFG0 dev 0 target readback %08x config %08x (target 01000000, config 110117CB expected)\n",
        R32 (PCIE_DBI + ATU_LOWER_TARGET), R32 (PCIE_CFG));
+
+  // The device's command register is zero with memory decoding off. Probe the
+  // 64-bit BAR size using the PCI all-ones convention, then restore both words.
+  Cmd  = R32 (PCIE_CFG + 4);
+  Bar0 = R32 (PCIE_CFG + 0x10);
+  Bar1 = R32 (PCIE_CFG + 0x14);
+  Log (L"  BAR probe: command %08x BAR0 %08x BAR1 %08x\\n", Cmd, Bar0, Bar1);
+  if (((Cmd & 3) == 0) && ((Bar0 & 1) == 0) && (((Bar0 >> 1) & 3) == 2)) {
+    W32 (PCIE_CFG + 0x10, 0xFFFFFFFF);
+    W32 (PCIE_CFG + 0x14, 0xFFFFFFFF);
+    gBS->Stall (100);
+    Mask0 = R32 (PCIE_CFG + 0x10);
+    Mask1 = R32 (PCIE_CFG + 0x14);
+    W32 (PCIE_CFG + 0x14, Bar1);
+    W32 (PCIE_CFG + 0x10, Bar0);
+    gBS->Stall (100);
+    BarMask = ((UINT64)Mask1 << 32) | (Mask0 & 0xFFFFFFF0U);
+    BarSize = ~BarMask + 1;
+    Log (L"  BAR0 64-bit mask %08x:%08x size %lx restored %08x:%08x\\n",
+         Mask1, Mask0, BarSize, R32 (PCIE_CFG + 0x14), R32 (PCIE_CFG + 0x10));
+  } else {
+    Log (L"  BAR0 size probe skipped: memory decode active, or BAR0 is not a 64-bit memory BAR\\n");
+  }
+
+  // Dump the conventional capability list, especially MSI/MSI-X, which a
+  // Windows bus driver would need to describe to the Qualcomm miniport.
+  CapOff = R32 (PCIE_CFG + 0x34) & 0xFC;
+  for (i = 0; i < 48 && CapOff >= 0x40 && CapOff < 0x100; i++) {
+    CapHdr  = R32 (PCIE_CFG + CapOff);
+    CapId   = CapHdr & 0xFF;
+    CapNext = (CapHdr >> 8) & 0xFC;
+    CapCtl  = CapHdr >> 16;
+    Log (L"  PCI capability @%02x: id %02x next %02x control %04x\\n", CapOff, CapId, CapNext, CapCtl);
+    if (CapId == 0x05) {
+      if ((CapCtl & BIT7) != 0) {
+        Log (L"    MSI-64 address %08x:%08x data %04x\\n",
+             R32 (PCIE_CFG + CapOff + 8), R32 (PCIE_CFG + CapOff + 4), R32 (PCIE_CFG + CapOff + 12) & 0xFFFF);
+      } else {
+        Log (L"    MSI-32 address %08x data %04x\\n",
+             R32 (PCIE_CFG + CapOff + 4), R32 (PCIE_CFG + CapOff + 8) & 0xFFFF);
+      }
+    } else if (CapId == 0x11) {
+      Log (L"    MSI-X table %08x PBA %08x\\n",
+           R32 (PCIE_CFG + CapOff + 4), R32 (PCIE_CFG + CapOff + 8));
+    }
+    if ((CapNext == 0) || (CapNext == CapOff)) {
+      break;
+    }
+    CapOff = CapNext;
+  }
 
   W32 (PCIE_DBI + ATU_VIEWPORT, 2);
   W32 (PCIE_DBI + ATU_CR2, 0);                                       // region off again
