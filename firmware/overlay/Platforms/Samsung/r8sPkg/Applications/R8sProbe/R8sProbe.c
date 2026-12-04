@@ -579,6 +579,16 @@ PcieReadEndpoint (
   Log (L"  link: GEN%d x%d\n", (v >> 16) & 0xF, (v >> 20) & 0x3F);
   W32 (PCIE_ELBI + ELBI_IRQ_PULSE, R32 (PCIE_ELBI + ELBI_IRQ_PULSE));
 
+  // Preserve the pre-probe map in the log before replacing the CFG0/ECAM
+  // regions. This shows which viewport the firmware actually used for the
+  // fixed config aperture when the endpoint first came up.
+  for (i = 0; i < 4; i++) {
+    W32 (PCIE_DBI + ATU_VIEWPORT, i);
+    Log (L"  iATU %d before probe: base %08x limit %08x target %08x ctrl1 %08x ctrl2 %08x\n",
+         i, R32 (PCIE_DBI + ATU_LOWER_BASE), R32 (PCIE_DBI + ATU_LIMIT),
+         R32 (PCIE_DBI + ATU_LOWER_TARGET), R32 (PCIE_DBI + ATU_CR1), R32 (PCIE_DBI + ATU_CR2));
+  }
+
   // iATU viewport 1: CFG0 to bus 1, device 0, function 0.
   W32 (PCIE_DBI + ATU_VIEWPORT, 1);
   W32 (PCIE_DBI + ATU_LOWER_BASE, PCIE_CFG);
@@ -636,6 +646,9 @@ PcieReadEndpoint (
   gBS->Stall (100);
   Log (L"  CFG0 dev 1 target readback %08x ctrl2 %08x; config %08x (target 01080000, config FFFFFFFF expected)\n",
        R32 (PCIE_DBI + ATU_LOWER_TARGET), R32 (PCIE_DBI + ATU_CR2), R32 (PCIE_CFG));
+  Log (L"  CFG0 dev 1 header: command %08x class/rev %08x subsystem %08x BAR0 %08x BAR1 %08x\n",
+       R32 (PCIE_CFG + 4), R32 (PCIE_CFG + 8), R32 (PCIE_CFG + 0x2C),
+       R32 (PCIE_CFG + 0x10), R32 (PCIE_CFG + 0x14));
   W32 (PCIE_DBI + ATU_LOWER_TARGET, 1U << 24);                 // restore bus 1, device 0
   gBS->Stall (100);
   Log (L"  CFG0 dev 0 target readback %08x config %08x (target 01000000, config 110117CB expected)\n",
