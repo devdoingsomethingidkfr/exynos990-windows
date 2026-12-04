@@ -28,7 +28,7 @@ jobs:
       - name: Build the drivers (Release|ARM64)
         shell: pwsh
         run: |
-          foreach ($p in "r8slog", "r8stouch", "r8sufs", "r8skeys", "r8sbatt") {
+          foreach ($p in "r8slog", "r8stouch", "r8sufs", "r8skeys", "r8sbatt", "r8spcie") {
             & $env:MSBUILD drivers\$p\$p.vcxproj /p:Configuration=Release /p:Platform=ARM64 /v:m /nologo
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
@@ -73,3 +73,4 @@ jobs:
         with:
           name: r8s-drivers-arm64
           path: out/drivers/
+

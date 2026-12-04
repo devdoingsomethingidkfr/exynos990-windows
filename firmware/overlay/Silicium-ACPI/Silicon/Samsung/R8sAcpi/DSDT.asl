@@ -155,6 +155,25 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "SAMSUN", "S5E9830 ", 4)
         }
 
         //
+        // r8s-woa: Exynos PCIe channel 0 (QCA6390 Wi-Fi) diagnostic bus parent.
+        // The one-shot UEFI probe configures iATU CFG0 before Windows starts; r8spcie
+        // reads this aperture and reports a child only when 17CB:1101 is present.
+        // This first stage intentionally does not bind the Qualcomm WLAN driver.
+        //
+        Device (PCW0)
+        {
+            Name (_HID, "RWOA0008")
+            Name (_UID, 0)
+
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+
+            Name (_CRS, ResourceTemplate ()
+            {
+                Memory32Fixed (ReadWrite, 0x11FFE000, 0x00002000)
+            })
+        }
+
+        //
         // r8s-woa: UFS host controller (Samsung UFSHCI @ 0x13100000; DT ufs@0x13100000:
         // HCI +0x000, vendor +0x1100, GIC SPI 321 = GSIV 353; dma-coherent). Driven by
         // r8sufs.sys, polled, on the link UEFI's UfsDxe brought up.
@@ -182,3 +201,4 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "SAMSUN", "S5E9830 ", 4)
         }
     }
 }
+

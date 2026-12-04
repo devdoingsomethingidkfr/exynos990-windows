@@ -119,22 +119,37 @@ Still host-only: plugging the phone into a PC doesn't switch it to device mode.
   "QCA639x" (`qcwlan6800sc8180.inf`, made for Snapdragon 8cx / SC8180X laptops),
   which binds `PCI\VEN_17CB&DEV_1101`.
 
-### Why it's hard
+### What the probe established
 
-1. **Windows only enumerates PCIe through ECAM** (MCFG). The DWC root complex has its
-   root port config in DBI and reaches devices through an iATU-mapped 8 KB CFG0
-   window: not ECAM. The Raspberry Pi 4 has the same problem; its UEFI exposes the
-   one device behind the bridge (VL805 xHCI) as a plain ACPI platform device instead.
-   That trick works for xHCI (no PCI driver needed) but not for a Wi-Fi chip whose
-   driver is a PCI driver.
-2. **No usable MSI for Windows.** The GIC is GICv2 without v2m frames; MSIs go to
-   the DWC internal MSI controller and come out as the single ELBI SPI. Windows can't
-   program that, so the Wi-Fi driver would get only INTx, and even INTx needs the
-   Samsung ELBI IRQ status cleared, which no generic driver does.
-3. **Bring-up**: PHY/PCS init (Samsung CAL `pcie-exynos9830-rc-cal.c`), PERST, CLKREQ,
-   WLAN_EN, the 0.95 V supply through ACPM, and the QCA6390 firmware (amss/m3/board data).
-4. The Windows Qualcomm driver is built for Qualcomm laptops and may expect Qualcomm
-   platform pieces (PEP, board data in ACPI) we don't have.
+The Dec 4 UEFI probe powers BUCK4M, raises WLAN_EN, and brings the QCA6390 up at
+Gen2 x1. It reads vendor/device `17CB:1101`, subsystem `010817CB`, and confirms BAR0
+is a 64-bit, 1 MiB memory BAR. The endpoint advertises MSI (32-bit address, up to 32
+messages, per-vector masking) and PCI Express capabilities; it has no MSI-X capability.
+
+The config-space access path is the immediate blocker. iATU regions start unconfigured;
+the probe's ECAM-shaped test reads return the endpoint for every bus-1 device number.
+Writing a CFG0 target for device 1 still returns the device-0 header. Function number 1
+does return all ones, so the alias is specifically across device numbers. Windows cannot
+scan this as a normal PCI bus without creating duplicate/phantom devices. The MSI
+capability alone also does not establish that the DWC MSI controller can be surfaced to
+Windows: it currently routes through the controller's internal MSI block and ELBI SPI.
+
+### Remaining work
+
+1. Keep the existing UEFI probe as a hardware diagnostic; it is not a Windows Wi-Fi test.
+2. Add an ACPI-described Exynos PCIe controller driver that owns power/PHY/link bring-up,
+   serializes iATU config accesses, and exposes one QCA6390 child instead of asking
+   Windows to scan the aliased device slots.
+3. Determine whether the ARM64 Qualcomm WLAN driver accepts that child bus stack. A
+   matching `PCI\VEN_17CB&DEV_1101` ID by itself does not prove the driver will start:
+   PCI config access, BAR mapping, DMA, power, and interrupt interfaces must work.
+4. Implement and test DWC MSI demultiplexing (or a supported INTx path), then supply the
+   QCA6390 firmware and board data from a compatible source. The firmware files are not
+   currently in this repository.
+
+The custom bus is therefore the next software milestone, but it is not yet a Wi-Fi driver.
+If the Qualcomm driver cannot work on a non-`pci.sys` parent, the fallback is a native
+Windows WLAN driver, which is a substantially larger effort.
 
 ### Power: the blocker, and the probe (new)
 
@@ -157,30 +172,28 @@ until something talks to ACPM.
 Run it with `tools\device\Probe-Wifi.ps1 [-Mode wifi] -Reboot` (phone in TWRP; or the
 installer's Tools page), then TWRP + `Pull-Logs.ps1` → `r8s-probe.txt`.
 
-If the link comes up, the next steps are: do the same bring-up in a DXE driver at
-ExitBootServices, describe the root port and an ECAM-shaped window for bus 1 in ACPI,
-and see whether Qualcomm's QCA6390 driver for Snapdragon laptops binds (it needs MSI or
-at least INTx through the ELBI interrupt, firmware files, and may want Qualcomm platform
-pieces). The ACPM client is also what sound (the CS35L41 supplies) and battery charging
-control would need.
+`Probe-Wifi.ps1` arms the probe for the next UEFI Shell boot. `startup.nsh` runs it once,
+then continues into Windows in that same boot; the probe leaves the chip powered so the
+Windows-side test can follow. The probe itself only validates UEFI bring-up and config
+access—it does not test Windows enumeration or Wi-Fi networking. Once a Windows driver
+build is ready, the next test can reuse this same probe-first boot and inspect Windows
+device/install logs afterward; no new hardware probe is needed before then.
+
+The ACPM client is also what sound (the CS35L41 supplies) and battery charging control
+would need.
 
 ### Options, in order of realism
 
 1. **USB Wi-Fi or USB Ethernet** after USB host works. Win11 ARM64 ships
    `UsbNcm.sys` (CDC-NCM: many USB-C Ethernet adapters, Android/iPhone tethering).
    RNDIS reportedly isn't available on Windows ARM64.
-2. **Firmware-side PCIe bring-up + "ECAM-shaped" window**, then try Qualcomm's driver:
-   UEFI does the PHY/link bring-up and programs the iATU so bus 1 dev 0 appears at an
-   ECAM offset, MCFG describes only bus 1, INTx via `_PRT`. Risky: device-number
-   aliasing in the CFG0 window (accesses to dev 1–31 must not land on other memory),
-   no MSI, and an unknown driver.
-3. **Own KMDF bus driver** that does config access through DBI/iATU itself and
-   creates a PDO for the QCA6390, plus our own interrupt handling. Then we'd still
-   need Qualcomm's driver to accept a non-pci.sys parent, or write a WLAN driver
-   (NetAdapterCx + WDI, MHI, firmware loading): months of work.
-
-Recommendation: **don't start Wi-Fi now**; use USB networking. Revisit PCIe when
-everything else works; the same PCIe work would also reach the modem.
+2. **Custom Exynos PCIe bus driver**: the current direction. It must hide aliased slots,
+   expose one QCA child, manage the PCIe endpoint's BAR and supply DMA/config interfaces,
+   and handle interrupts. The first checkpoint is whether the ARM64 Qualcomm driver starts
+   on this bus; a child node appearing in Device Manager is not yet working Wi-Fi.
+3. **Native WLAN driver** if the vendor driver requires the Microsoft PCI bus stack. This
+   would require implementing the WLAN control/data path, firmware loading, and Windows
+   networking integration, and is a much larger project.
 
 ## 3. Sound
 
@@ -232,3 +245,4 @@ any Windows driver.
 - [RPi4 UEFI: xHCI as an ACPI platform device because the PCIe bridge isn't ECAM](https://patchew.org/EDK2/20191219121434.2856-1-pete@akeo.ie/20191219121434.2856-7-pete@akeo.ie).
 - [USB device class drivers included in Windows](https://learn.microsoft.com/windows-hardware/drivers/usbcon/supported-usb-classes) (UsbNcm).
 - [ACX audio class extensions](https://learn.microsoft.com/windows-hardware/drivers/audio/acx-audio-class-extensions-overview).
+

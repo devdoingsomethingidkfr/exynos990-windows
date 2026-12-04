@@ -1,0 +1,58 @@
+;
+; r8spcie.inf - diagnostic parent for the Exynos 990 PCIe Wi-Fi endpoint.
+; It verifies the UEFI-prepared CFG0 aperture and enumerates a non-PCI test PDO.
+; It deliberately does not match the Qualcomm WLAN driver yet.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+CatalogFile = r8spcie.cat
+DriverVer   = 12/04/2026,0.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+r8spcie.sys = 1,,
+
+[Manufacturer]
+%ProviderName% = Models,NTarm64.10.0...16299
+
+[Models.NTarm64.10.0...16299]
+%DeviceDesc% = R8sPcie_Install, ACPI\RWOA0008
+
+[R8sPcie_Install.NT]
+CopyFiles = R8sPcie_CopyFiles
+
+[R8sPcie_CopyFiles]
+r8spcie.sys
+
+[R8sPcie_Install.NT.Services]
+AddService = r8spcie, 0x00000002, R8sPcie_Service
+
+[R8sPcie_Service]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\r8spcie.sys
+
+[R8sPcie_Install.NT.Wdf]
+KmdfService = r8spcie, R8sPcie_WdfSection
+
+[R8sPcie_WdfSection]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+ProviderName = "r8s-woa"
+DiskName     = "r8s-woa PCIe diagnostic driver"
+DeviceDesc   = "Exynos PCIe Wi-Fi probe bus"
+ServiceDesc  = "r8s-woa PCIe diagnostic bus"
+
