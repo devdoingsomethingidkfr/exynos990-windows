@@ -64,7 +64,7 @@
 #define PCIE_DBI        0x133F0000
 #define PCIE_PCS        0x133D0000
 #define PCIE_CFG        0x11FFE000      // CFG0 window, 8 KB
-#define PCIE_ECAM_TEST  0x11E00000      // 1 MB of the PCIe window, for the ECAM-layout test
+#define PCIE_ECAM_TEST  0x11D00000      // 2 MB span; bus-1 test window is +1 MB, clear of PCIE_CFG
 
 // ELBI
 #define ELBI_IRQ_PULSE         0x000
