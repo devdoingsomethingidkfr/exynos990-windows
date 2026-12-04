@@ -629,6 +629,14 @@ PcieReadEndpoint (
     }
   }
 
+  // Samsung's Exynos driver selects the requested BDF through the CFG0 target address.
+  // Verify that explicit device-1 routing returns no device, then restore QCA6390 at dev 0.
+  W32 (PCIE_DBI + ATU_VIEWPORT, 1);
+  W32 (PCIE_DBI + ATU_LOWER_TARGET, (1U << 24) | (1U << 19));  // bus 1, device 1, function 0
+  gBS->Stall (100);
+  Log (L"  CFG0 explicit bus 1 dev 1 fn 0: %08x (should be FFFFFFFF)\n", R32 (PCIE_CFG));
+  W32 (PCIE_DBI + ATU_LOWER_TARGET, 1U << 24);                 // restore bus 1, device 0
+
   W32 (PCIE_DBI + ATU_VIEWPORT, 2);
   W32 (PCIE_DBI + ATU_CR2, 0);                                       // region off again
 }
