@@ -82,7 +82,7 @@ CreateDiagnosticChild(_In_ WDFDEVICE Parent)
   return status;
 }
 
-static NTSTATUS
+NTSTATUS
 EvtDevicePrepareHardware(
   _In_ WDFDEVICE Device,
   _In_ WDFCMRESLIST ResourcesRaw,
@@ -128,14 +128,15 @@ EvtDevicePrepareHardware(
   return STATUS_DEVICE_CONFIGURATION_ERROR;
 }
 
-static NTSTATUS
+NTSTATUS
 EvtDeviceReleaseHardware(
   _In_ WDFDEVICE Device,
   _In_ WDFCMRESLIST ResourcesTranslated
   )
 {
-  UNREFERENCED_PARAMETER(ResourcesTranslated);
   PDEVICE_CONTEXT context = DeviceGetContext(Device);
+
+  UNREFERENCED_PARAMETER(ResourcesTranslated);
   if (context->CfgBase != NULL) {
     MmUnmapIoSpace(context->CfgBase, QCA_CFG_LENGTH);
     context->CfgBase = NULL;
@@ -143,15 +144,16 @@ EvtDeviceReleaseHardware(
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS
+NTSTATUS
 EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
 {
-  UNREFERENCED_PARAMETER(Driver);
   WDF_PNPPOWER_EVENT_CALLBACKS pnpCallbacks;
   WDF_OBJECT_ATTRIBUTES attributes;
   WDFDEVICE device;
   PDEVICE_CONTEXT context;
   NTSTATUS status;
+
+  UNREFERENCED_PARAMETER(Driver);
 
   WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCallbacks);
   pnpCallbacks.EvtDevicePrepareHardware = EvtDevicePrepareHardware;
