@@ -634,8 +634,12 @@ PcieReadEndpoint (
   W32 (PCIE_DBI + ATU_VIEWPORT, 1);
   W32 (PCIE_DBI + ATU_LOWER_TARGET, (1U << 24) | (1U << 19));  // bus 1, device 1, function 0
   gBS->Stall (100);
-  Log (L"  CFG0 explicit bus 1 dev 1 fn 0: %08x (should be FFFFFFFF)\n", R32 (PCIE_CFG));
+  Log (L"  CFG0 dev 1 target readback %08x ctrl2 %08x; config %08x (target 01080000, config FFFFFFFF expected)\n",
+       R32 (PCIE_DBI + ATU_LOWER_TARGET), R32 (PCIE_DBI + ATU_CR2), R32 (PCIE_CFG));
   W32 (PCIE_DBI + ATU_LOWER_TARGET, 1U << 24);                 // restore bus 1, device 0
+  gBS->Stall (100);
+  Log (L"  CFG0 dev 0 target readback %08x config %08x (target 01000000, config 110117CB expected)\n",
+       R32 (PCIE_DBI + ATU_LOWER_TARGET), R32 (PCIE_CFG));
 
   W32 (PCIE_DBI + ATU_VIEWPORT, 2);
   W32 (PCIE_DBI + ATU_CR2, 0);                                       // region off again
