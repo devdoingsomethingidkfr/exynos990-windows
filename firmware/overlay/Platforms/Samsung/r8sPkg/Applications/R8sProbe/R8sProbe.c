@@ -618,10 +618,15 @@ PcieReadEndpoint (
   v = R32 (PCIE_DBI + ATU_CR2);
   Log (L"  ECAM test: region 2 CTRL2 reads %08x (shift mode %a)\n", v, (v & BIT28) ? "kept" : "NOT supported");
   if ((v & BIT28) != 0) {
+    Log (L"  ECAM ATU2: base %08x limit %08x target %08x ctrl1 %08x ctrl2 %08x\n",
+         R32 (PCIE_DBI + ATU_LOWER_BASE), R32 (PCIE_DBI + ATU_LIMIT),
+         R32 (PCIE_DBI + ATU_LOWER_TARGET), R32 (PCIE_DBI + ATU_CR1), v);
     Log (L"  ECAM dev 0 fn 0: %08x %08x (should be 110117CB, as above)\n", R32 (PCIE_ECAM_TEST + 0x100000), R32 (PCIE_ECAM_TEST + 0x100008));
     Log (L"  ECAM dev 0 fn 1: %08x (should be FFFFFFFF)\n", R32 (PCIE_ECAM_TEST + 0x101000));
-    Log (L"  ECAM dev 1 fn 0: %08x (should be FFFFFFFF)\n", R32 (PCIE_ECAM_TEST + 0x108000));
-    Log (L"  ECAM dev 31 fn 7: %08x (should be FFFFFFFF)\n", R32 (PCIE_ECAM_TEST + 0x1FF000));
+    for (i = 0; i < 32; i++) {
+      Log (L"  ECAM bus 1 dev %02x fn 0: %08x\n", i,
+           R32 (PCIE_ECAM_TEST + 0x100000 + (i << 15)));
+    }
   }
 
   W32 (PCIE_DBI + ATU_VIEWPORT, 2);
