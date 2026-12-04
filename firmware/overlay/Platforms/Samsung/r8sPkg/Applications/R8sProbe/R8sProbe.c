@@ -651,7 +651,7 @@ PcieReadEndpoint (
        R32 (PCIE_CFG + 0x10), R32 (PCIE_CFG + 0x14));
   W32 (PCIE_DBI + ATU_LOWER_TARGET, (1U << 24) | (1U << 16));  // bus 1, device 0, function 1
   gBS->Stall (100);
-  Log (L"  CFG0 dev 0 fn 1 target %08x config %08x class/rev %08x subsystem %08x (config FFFFFFFF expected)\\n",
+  Log (L"  CFG0 dev 0 fn 1 target %08x config %08x class/rev %08x subsystem %08x (config FFFFFFFF expected)\n",
        R32 (PCIE_DBI + ATU_LOWER_TARGET), R32 (PCIE_CFG), R32 (PCIE_CFG + 8), R32 (PCIE_CFG + 0x2C));
   W32 (PCIE_DBI + ATU_LOWER_TARGET, 1U << 24);                 // restore bus 1, device 0
   gBS->Stall (100);
