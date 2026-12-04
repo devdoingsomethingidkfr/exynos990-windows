@@ -601,15 +601,16 @@ PcieReadEndpoint (
   //
   // Windows reads PCI config space only in the standard ECAM layout (bus << 20 | dev << 15 |
   // fn << 12). The DesignWare iATU has a "config shift mode" (REGION_CTRL_2 bit 28) that
-  // takes the device/function from those address bits. Test it on a 1 MB window for bus 1:
-  // device 0 must read as the QCA6390, function 1 and device 1 must read as nothing.
+  // takes the device/function from those address bits. Linux maps bus 1 at CPU base + 1 MB
+  // with a zero PCI target address. Mirror that setup: device 0 must read as the QCA6390,
+  // function 1 and device 1 must read as nothing.
   //
   Log (L"  DesignWare version %08x type %08x\n", R32 (PCIE_DBI + 0x8F8), R32 (PCIE_DBI + 0x8FC));
   W32 (PCIE_DBI + ATU_VIEWPORT, 2);
-  W32 (PCIE_DBI + ATU_LOWER_BASE, PCIE_ECAM_TEST);
+  W32 (PCIE_DBI + ATU_LOWER_BASE, PCIE_ECAM_TEST + 0x100000);
   W32 (PCIE_DBI + ATU_UPPER_BASE, 0);
-  W32 (PCIE_DBI + ATU_LIMIT, PCIE_ECAM_TEST + 0x100000 - 1);
-  W32 (PCIE_DBI + ATU_LOWER_TARGET, 1U << 20);                      // bus 1 in ECAM layout
+  W32 (PCIE_DBI + ATU_LIMIT, PCIE_ECAM_TEST + 0x200000 - 1);
+  W32 (PCIE_DBI + ATU_LOWER_TARGET, 0);
   W32 (PCIE_DBI + ATU_UPPER_TARGET, 0);
   W32 (PCIE_DBI + ATU_CR1, 4);                                       // CFG0
   W32 (PCIE_DBI + ATU_CR2, BIT31 | BIT28);                           // enable, CFG shift mode
@@ -617,10 +618,10 @@ PcieReadEndpoint (
   v = R32 (PCIE_DBI + ATU_CR2);
   Log (L"  ECAM test: region 2 CTRL2 reads %08x (shift mode %a)\n", v, (v & BIT28) ? "kept" : "NOT supported");
   if ((v & BIT28) != 0) {
-    Log (L"  ECAM dev 0 fn 0: %08x %08x (should be 110117CB, as above)\n", R32 (PCIE_ECAM_TEST), R32 (PCIE_ECAM_TEST + 8));
-    Log (L"  ECAM dev 0 fn 1: %08x (should be FFFFFFFF)\n", R32 (PCIE_ECAM_TEST + 0x1000));
-    Log (L"  ECAM dev 1 fn 0: %08x (should be FFFFFFFF)\n", R32 (PCIE_ECAM_TEST + 0x8000));
-    Log (L"  ECAM dev 31 fn 7: %08x (should be FFFFFFFF)\n", R32 (PCIE_ECAM_TEST + 0xFF000));
+    Log (L"  ECAM dev 0 fn 0: %08x %08x (should be 110117CB, as above)\n", R32 (PCIE_ECAM_TEST + 0x100000), R32 (PCIE_ECAM_TEST + 0x100008));
+    Log (L"  ECAM dev 0 fn 1: %08x (should be FFFFFFFF)\n", R32 (PCIE_ECAM_TEST + 0x101000));
+    Log (L"  ECAM dev 1 fn 0: %08x (should be FFFFFFFF)\n", R32 (PCIE_ECAM_TEST + 0x108000));
+    Log (L"  ECAM dev 31 fn 7: %08x (should be FFFFFFFF)\n", R32 (PCIE_ECAM_TEST + 0x1FF000));
   }
 
   W32 (PCIE_DBI + ATU_VIEWPORT, 2);
