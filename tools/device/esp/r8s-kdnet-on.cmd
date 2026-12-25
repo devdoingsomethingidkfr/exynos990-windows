@@ -10,6 +10,7 @@ bcdedit /store %B% /set {dbgsettings} hostip 192.168.137.1 || exit /b 1
 bcdedit /store %B% /set {dbgsettings} port 50000 || exit /b 1
 bcdedit /store %B% /set {dbgsettings} key 1.2.3.4 || exit /b 1
 bcdedit /store %B% /set {dbgsettings} busparams 0 || exit /b 1
+bcdedit /store %B% /set {globalsettings} inherit {dbgsettings} {emssettings} {badmemory}
 bcdedit /store %B% /set {default} debug on || exit /b 1
 echo.
 bcdedit /store %B% /enum {dbgsettings}
