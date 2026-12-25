@@ -585,8 +585,109 @@ PcieTrain (
 // iATU region 0 (MEM, identity). The root port forwards that range; the endpoint gets
 // memory + bus mastering. Windows gets {address, size} in R8sPcieBar.
 //
+
+//
+// Step 3 of Wi-Fi: interrupts. As Samsung's pcie-exynos-host-v0.c does for the QCA6390:
+// MSI writes from the chip go to a target address the DesignWare controller catches
+// (PCIE_MSI_ADDR_LO/HI); each vector sets a bit in PCIE_MSI_INTR0_STATUS, and ELBI
+// IRQ_PULSE bit 29 (MSI rising) raises the one GIC line, SPI 314 (GSIV 346).
+// The endpoint's MSI capability gets that address, data 0, up to 16 vectors.
+// Self-test: reset the chip's MHI (BHI_INTVEC = 0, MHICTRL.RESET); the chip answers with
+// an MSI, polled here in PCIE_MSI_INTR0_STATUS. Windows gets {target, vectors} in R8sPcieMsi.
+//
 #define PCIE_MEM       0x11000000
 #define PCIE_MEM_MAX   0x00D00000      // up to 0x11D00000 (the ECAM test window)
+#define DBI_MSI_ADDR_LO     0x820
+#define DBI_MSI_ADDR_HI     0x824
+#define DBI_MSI_INTR0_EN    0x828
+#define DBI_MSI_INTR0_MASK  0x82C
+#define DBI_MSI_INTR0_STAT  0x830
+#define ELBI_IRQ_EN_PULSE   0x00C
+#define ELBI_IRQ_MSI_RISE   BIT29
+
+STATIC
+VOID
+PcieMsiSetupAndTest (
+  IN UINT32  BarSize
+  )
+{
+  EFI_PHYSICAL_ADDRESS  Page = 0xFFFFFFFF;
+  UINT32                Ptr, Hdr = 0, Ctrl, Mmc, Mme, DataOff, i, St = 0, Bhi, Pulse;
+  UINT64                Var[2];
+  EFI_STATUS            Status;
+
+  if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType, 1, &Page))) {
+    Log (L"  MSI: no page for the target address\n");
+    return;
+  }
+  ZeroMem ((VOID *)(UINTN)Page, EFI_PAGE_SIZE);
+
+  // Root complex: target address, all 32 vectors enabled and unmasked, MSI -> IRQ line.
+  W32 (PCIE_DBI + DBI_MSI_ADDR_LO, (UINT32)Page);
+  W32 (PCIE_DBI + DBI_MSI_ADDR_HI, 0);
+  W32 (PCIE_DBI + DBI_MSI_INTR0_EN, 0xFFFFFFFF);
+  W32 (PCIE_DBI + DBI_MSI_INTR0_MASK, 0);
+  W32 (PCIE_DBI + DBI_MSI_INTR0_STAT, 0xFFFFFFFF);
+  SET32 (PCIE_ELBI + ELBI_IRQ_EN_PULSE, ELBI_IRQ_MSI_RISE);
+  W32 (PCIE_ELBI + ELBI_IRQ_PULSE, R32 (PCIE_ELBI + ELBI_IRQ_PULSE));
+
+  // Endpoint: find the MSI capability (ID 5).
+  Ptr = R32 (PCIE_CFG + 0x34) & 0xFC;
+  for (i = 0; (i < 48) && (Ptr >= 0x40); i++) {
+    Hdr = R32 (PCIE_CFG + Ptr);
+    if ((Hdr & 0xFF) == 0x05) {
+      break;
+    }
+    Ptr = (Hdr >> 8) & 0xFC;
+  }
+  if ((Ptr < 0x40) || ((Hdr & 0xFF) != 0x05)) {
+    Log (L"  MSI: the endpoint has no MSI capability\n");
+    return;
+  }
+  Ctrl    = Hdr >> 16;
+  Mmc     = (Ctrl >> 1) & 7;                                         // log2 of vectors it can do
+  Mme     = (Mmc > 4) ? 4 : Mmc;                                     // up to 16
+  DataOff = (Ctrl & BIT7) ? 0xC : 0x8;
+  W32 (PCIE_CFG + Ptr + 4, (UINT32)Page);
+  if (Ctrl & BIT7) {
+    W32 (PCIE_CFG + Ptr + 8, 0);
+  }
+  W32 (PCIE_CFG + Ptr + DataOff, R32 (PCIE_CFG + Ptr + DataOff) & 0xFFFF0000);   // data 0
+  Ctrl = (Ctrl & ~(7U << 4)) | (Mme << 4) | BIT0;
+  W32 (PCIE_CFG + Ptr, (Hdr & 0xFFFF) | (Ctrl << 16));
+  Log (L"  MSI: target %08x, cap at %02x, %a, can %u vectors, enabled %u; ctrl now %04x\n",
+       (UINT32)Page, Ptr, (Hdr & (BIT7 << 16)) ? "64-bit" : "32-bit", 1U << Mmc, 1U << Mme,
+       R32 (PCIE_CFG + Ptr) >> 16);
+
+  // Self-test through MHI.
+  Bhi = R32 (PCIE_MEM + 0x28);
+  Log (L"  MHI before: ver %08x ctrl %08x status %08x bhioff %08x\n", R32 (PCIE_MEM + 0x8),
+       R32 (PCIE_MEM + 0x38), R32 (PCIE_MEM + 0x48), Bhi);
+  if ((Bhi != 0) && (Bhi + 0x40 <= BarSize)) {
+    Log (L"  BHI before: execenv %08x status %08x\n", R32 (PCIE_MEM + Bhi + 0x28), R32 (PCIE_MEM + Bhi + 0x2C));
+    W32 (PCIE_MEM + Bhi + 0x3C, 0);                                  // BHI_INTVEC = vector 0
+  }
+  W32 (PCIE_MEM + 0x38, R32 (PCIE_MEM + 0x38) | BIT1);              // MHICTRL.MHI_RESET
+  for (i = 0; i < 500; i++) {
+    St = R32 (PCIE_DBI + DBI_MSI_INTR0_STAT);
+    if (St != 0) {
+      break;
+    }
+    gBS->Stall (1000);
+  }
+  Pulse = R32 (PCIE_ELBI + ELBI_IRQ_PULSE);
+  Log (L"  MSI test: INTR0 status %08x after %u ms, ELBI pulse %08x (bit 29 = MSI) -> %a\n", St, i, Pulse,
+       (St != 0) ? "the chip CAN interrupt" : "no MSI seen");
+  Log (L"  MHI after: ctrl %08x status %08x\n", R32 (PCIE_MEM + 0x38), R32 (PCIE_MEM + 0x48));
+  W32 (PCIE_DBI + DBI_MSI_INTR0_STAT, 0xFFFFFFFF);
+  W32 (PCIE_ELBI + ELBI_IRQ_PULSE, Pulse);
+
+  Var[0] = Page;
+  Var[1] = 1U << Mme;
+  Status = gRT->SetVariable (L"R8sPcieMsi", &mR8sPcieVarGuid,
+             EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS, sizeof (Var), Var);
+  Log (L"  R8sPcieMsi variable for Windows: %r\n", Status);
+}
 
 STATIC
 VOID
@@ -652,6 +753,8 @@ PcieAssignBar0 (
   St = gRT->SetVariable (L"R8sPcieBar", &mR8sPcieVarGuid,
          EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS, sizeof (Var), Var);
   Log (L"  R8sPcieBar variable for Windows: %r\n", St);
+
+  PcieMsiSetupAndTest (Size);
 }
 
 STATIC

@@ -270,3 +270,15 @@ Now:
   its memory resource and BUS_INTERFACE_STANDARD for config space (through CFG0).
   Registry: ClassRev, Subsystem, BarAddress, BarSize, Child (NTSTATUS of creating it).
 - Not yet: interrupts, DMA, power. No driver binds the child yet.
+
+### Step 3: interrupts, part 1 (2026-12-25)
+
+From Samsung's pcie-exynos-host-v0.c (EP_QC_WIFI): MSIs go to the DesignWare MSI
+controller (DBI 0x820/0x824 target, 0x828 enable, 0x82C mask, 0x830 status); ELBI
+IRQ_EN_PULSE bit 29 routes "MSI rising" to the controller's one GIC line, SPI 314 =
+GSIV 346 (level). Android's cnss2 uses 16 vectors (MHI 3, CE 5, WAKE 1, DP 7).
+
+R8sProbe now programs that (target = a reserved page below 4 GB), points the endpoint's
+MSI capability at it (data 0, up to 16 vectors), and self-tests: BHI_INTVEC = 0 plus
+MHICTRL.RESET should make the chip send an MSI, seen in PCIE_MSI_INTR0_STATUS.
+`R8sPcieMsi` = {target, vectors} for Windows.
