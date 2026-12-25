@@ -63,6 +63,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
 
 typedef struct _CHILD_CONTEXT {
   WDFDEVICE Parent;
+  PKINTERRUPT ClearInterrupt;   /* our ISR on the child's interrupt: clears Samsung's controller */
 } CHILD_CONTEXT, *PCHILD_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CHILD_CONTEXT, ChildGetContext)
@@ -72,6 +73,9 @@ EVT_WDF_DRIVER_DEVICE_ADD EvtDriverDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE EvtDevicePrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE EvtDeviceReleaseHardware;
 EVT_WDF_DEVICE_RESOURCES_QUERY EvtChildResourcesQuery;
+EVT_WDF_DEVICE_PREPARE_HARDWARE EvtChildPrepareHardware;
+EVT_WDF_DEVICE_RELEASE_HARDWARE EvtChildReleaseHardware;
+KSERVICE_ROUTINE ChildClearIsr;
 EVT_WDF_INTERRUPT_ISR EvtIsr;
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED EvtD0EntryPostInterruptsEnabled;
 EVT_WDF_TIMER EvtReportTimer;
@@ -357,6 +361,14 @@ CreatePciChild(_In_ WDFDEVICE Parent)
   pdoCallbacks.EvtDeviceResourceRequirementsQuery = EvtChildResourceRequirementsQuery;
   WdfPdoInitSetEventCallbacks(init, &pdoCallbacks);
 
+  {
+    WDF_PNPPOWER_EVENT_CALLBACKS cb;
+
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&cb);
+    cb.EvtDevicePrepareHardware = EvtChildPrepareHardware;
+    cb.EvtDeviceReleaseHardware = EvtChildReleaseHardware;
+    WdfDeviceInitSetPnpPowerEventCallbacks(init, &cb);
+  }
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, CHILD_CONTEXT);
   status = WdfDeviceCreate(&init, &attributes, &child);
   if (!NT_SUCCESS(status)) {
@@ -389,6 +401,96 @@ CreatePciChild(_In_ WDFDEVICE Parent)
     WdfObjectDelete(child);
   }
   return status;
+}
+
+/*
+ * The chip's MSIs land in the DesignWare MSI controller (DBI 0x830) and Samsung's ELBI register,
+ * which hold the controller's level interrupt up until cleared. Qualcomm's driver knows neither,
+ * so this ISR, connected to the child's interrupt when the child starts (before Qualcomm's driver
+ * connects its own: it runs first), clears both and returns FALSE so Windows goes on to Qualcomm's.
+ */
+BOOLEAN
+ChildClearIsr(_In_ PKINTERRUPT Interrupt, _In_opt_ PVOID Context)
+{
+  PDEVICE_CONTEXT ctx = (PDEVICE_CONTEXT)Context;
+  ULONG pulse, status, n;
+
+  UNREFERENCED_PARAMETER(Interrupt);
+  if (ctx == NULL || ctx->Elbi == NULL || ctx->Dbi == NULL) {
+    return FALSE;
+  }
+  for (n = 0; n < 8; n++) {             /* until both read 0: the line must drop, or it storms */
+    pulse = READ_REGISTER_ULONG((PULONG)(ctx->Elbi + ELBI_IRQ_PULSE));
+    status = READ_REGISTER_ULONG((PULONG)(ctx->Dbi + DBI_MSI_INTR0_STATUS));
+    if (pulse == 0 && status == 0) {
+      break;
+    }
+    if (status != 0) {
+      WRITE_REGISTER_ULONG((PULONG)(ctx->Dbi + DBI_MSI_INTR0_STATUS), status);
+      InterlockedIncrement(&ctx->MsiCount);
+      InterlockedOr(&ctx->StatusSeen, (LONG)status);
+    }
+    if (pulse != 0) {
+      WRITE_REGISTER_ULONG((PULONG)(ctx->Elbi + ELBI_IRQ_PULSE), pulse);
+    }
+    InterlockedIncrement(&ctx->IrqCount);
+  }
+  return FALSE;
+}
+
+NTSTATUS
+EvtChildPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw, _In_ WDFCMRESLIST ResourcesTranslated)
+{
+  PCHILD_CONTEXT cctx = ChildGetContext(Device);
+  ULONG i, count = WdfCmResourceListGetCount(ResourcesTranslated);
+
+  UNREFERENCED_PARAMETER(ResourcesRaw);
+  for (i = 0; i < count && cctx->ClearInterrupt == NULL; i++) {
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR r = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
+    IO_CONNECT_INTERRUPT_PARAMETERS p;
+    NTSTATUS status;
+
+    if (r == NULL || r->Type != CmResourceTypeInterrupt || (r->Flags & CM_RESOURCE_INTERRUPT_MESSAGE)) {
+      continue;
+    }
+    RtlZeroMemory(&p, sizeof(p));
+    p.Version = CONNECT_FULLY_SPECIFIED;
+    p.FullySpecified.PhysicalDeviceObject = WdfDeviceWdmGetDeviceObject(Device);
+    p.FullySpecified.InterruptObject = &cctx->ClearInterrupt;
+    p.FullySpecified.ServiceRoutine = ChildClearIsr;
+    p.FullySpecified.ServiceContext = DeviceGetContext(cctx->Parent);
+    p.FullySpecified.SynchronizeIrql = (KIRQL)r->u.Interrupt.Level;
+    p.FullySpecified.ShareVector = TRUE;
+    p.FullySpecified.Vector = r->u.Interrupt.Vector;
+    p.FullySpecified.Irql = (KIRQL)r->u.Interrupt.Level;
+    p.FullySpecified.InterruptMode = (r->Flags & CM_RESOURCE_INTERRUPT_LATCHED) ? Latched : LevelSensitive;
+    p.FullySpecified.ProcessorEnableMask = r->u.Interrupt.Affinity;
+    p.FullySpecified.Group = r->u.Interrupt.Group;
+    status = IoConnectInterruptEx(&p);
+    SetValue(cctx->Parent, L"ChildClearIsr", NT_SUCCESS(status) ? 1 : (ULONG)status);
+    if (!NT_SUCCESS(status)) {
+      cctx->ClearInterrupt = NULL;
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS
+EvtChildReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslated)
+{
+  PCHILD_CONTEXT cctx = ChildGetContext(Device);
+
+  UNREFERENCED_PARAMETER(ResourcesTranslated);
+  if (cctx->ClearInterrupt != NULL) {
+    IO_DISCONNECT_INTERRUPT_PARAMETERS d;
+
+    RtlZeroMemory(&d, sizeof(d));
+    d.Version = CONNECT_FULLY_SPECIFIED;
+    d.ConnectionContext.InterruptObject = cctx->ClearInterrupt;
+    IoDisconnectInterruptEx(&d);
+    cctx->ClearInterrupt = NULL;
+  }
+  return STATUS_SUCCESS;
 }
 
 /* ---- interrupts: the DesignWare MSI controller's line ---- */
