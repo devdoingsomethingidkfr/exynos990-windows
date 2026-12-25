@@ -12,6 +12,7 @@
   R8sAcpi/FADT.aslc            # r8s-woa: PSCI via SMC (upstream says HVC)
   S5E9830/GTDT.aslc
   S5E9830/MADT.aslc
+  R8sAcpi/DBG2.aslc            # r8s-woa: KDNET over USB EEM (USB0 as a debug NET port)
 
 [Binaries]
   ASL|Common/SSDT.aml
