@@ -46,6 +46,12 @@ git -C "$MU" checkout --quiet "$MU_REF"
 git -C "$MU" submodule foreach --recursive --quiet 'git reset -q --hard; git clean -qfd' || true
 git -C "$MU" submodule update --init --recursive --force --checkout
 
+# R8S_NO_NASM_EXTDEP=1 (Build-Uefi.ps1 on WSL): NuGet can't fetch mu_nasm there (mono on
+# newer Ubuntu), and an AArch64 build doesn't use nasm anyway; drop the dependency.
+if [[ "${R8S_NO_NASM_EXTDEP:-0}" == 1 ]]; then
+  rm -f "$MU/Mu_Basecore/BaseTools/Bin/nasm_ext_dep.yaml"
+fi
+
 echo "==> Resetting Samsung platforms, configs and ACPI to upstream before applying the overlay"
 git -C "$MU" checkout -- Platforms/Samsung Resources/Configs
 git -C "$MU" clean -fdq -- Platforms/Samsung Resources/Configs
