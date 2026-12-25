@@ -38,6 +38,13 @@ try {
     Invoke-PhoneShell "[ -d /tmp/esp/r8s/drivers ] || mv /tmp/esp/r8s/$(Split-Path $Drivers -Leaf) /tmp/esp/r8s/drivers; true" | Out-Null
     Invoke-Adb push $tmp /tmp/esp/r8s-install-drivers.cmd | Out-Null
     Invoke-Adb push $tmp /tmp/esp/drv.cmd | Out-Null                        # short name: S:\drv.cmd
+    foreach ($v in "A", "B") {                                  # patched Wi-Fi driver (Patch-Wifi.ps1)
+        $pd = Join-Path $script:DefaultDataDir "wifi-patched\$v"
+        if (-not (Test-Path (Join-Path $pd "qcwlan6800sc81.sys"))) { continue }
+        Invoke-PhoneShell "mkdir -p /tmp/esp/r8s/wifipatch/$v" | Out-Null
+        foreach ($f in Get-ChildItem $pd -File) { Invoke-Adb push $f.FullName "/tmp/esp/r8s/wifipatch/$v/$($f.Name)" | Out-Null }
+        Write-Host "Patched Wi-Fi driver $v copied (S:\wifi$($v.ToLower()).cmd in Windows)"
+    }
     $wifi = Join-Path $script:DefaultDataDir "wifi-driver"      # Qualcomm's Wi-Fi driver, installed by S:\wifi.cmd
     if (Test-Path (Join-Path $wifi "qcwlan6800sc8180.inf")) {
         Invoke-PhoneShell "mkdir -p /tmp/esp/r8s/wifi" | Out-Null

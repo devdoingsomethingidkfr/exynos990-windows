@@ -326,3 +326,13 @@ execenv 1 (SBL), MHISTATUS 0x101 (READY). Without it: EF128100, and the endpoint
 status shows Received Target Abort. In "wifi boot" mode R8sProbe now grants all RAM Windows
 may use (conventional, boot services, loader) and skips the test loads; Qualcomm's driver
 (D:\woa\wifi-driver, copied by Push-Drivers, installed with S:\wifi.cmd) loads the firmware.
+
+Qualcomm's driver and the missing MSI (2026-12-25): the driver registers only MSI handlers
+with NDIS (NDIS_MINIPORT_INTERRUPT_CHARACTERISTICS: InterruptHandler, DpcHandler and the line
+Enable/Disable are NULL, MsiSupported 1). The Exynos 990's GIC-400 has no MSI for Windows, so
+NDIS connected the line and called InterruptHandler = 0: bugcheck 0xD1 (0, 9, 8, 0) as r8slog
+recorded. Its "no MSI support" string is only a log line. tools/device/Patch-Wifi.ps1 patches
+the user's own copy on the PC: line handlers in .text slack that call the MSI handlers (variant
+A: ids 0-2 with the chip on 1 vector; B: ids 0-15 with 16 vectors), and the granted message count
+forced (the chip's vector tables exist for 32/16/8/1). r8spcie 0.6 connects an ISR of its own to
+the child's interrupt that clears the DesignWare MSI status and Samsung's ELBI pulse.
