@@ -34,6 +34,7 @@
 #define ELBI_IRQ_PULSE             0x000
 #define ELBI_IRQ_MSI_RISE          (1UL << 29)
 #define DBI_MSI_INTR0_STATUS       0x830
+#define PCIE_GSIV                  346         /* SPI 314: the controller's line, MSIs arrive on it */
 
 static const GUID R8sPcieVarGuid = { 0x7a3c2e51, 0x9b44, 0x4d0e, { 0x8f, 0x21, 0x6c, 0x5a, 0x0b, 0x13, 0xd9, 0xe2 } };
 
@@ -55,6 +56,7 @@ typedef struct _DEVICE_CONTEXT {
   volatile LONG IrqCount;       /* every call of the ISR that found something */
   volatile LONG StatusSeen;     /* OR of all PCIE_MSI_INTR0_STATUS values */
   LONG      Reported;
+  BOOLEAN   ShareIrq;     /* child gets the interrupt too (registry ChildIrq, default 1) */
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
@@ -200,10 +202,12 @@ BusTranslateAddress(_In_ PVOID Context, _In_ PHYSICAL_ADDRESS BusAddress, _In_ U
 static PDMA_ADAPTER
 BusGetDmaAdapter(_In_ PVOID Context, _In_ PDEVICE_DESCRIPTION DeviceDescriptor, _Out_ PULONG NumberOfMapRegisters)
 {
-  UNREFERENCED_PARAMETER(Context);
-  UNREFERENCED_PARAMETER(DeviceDescriptor);
-  *NumberOfMapRegisters = 0;
-  return NULL;                          /* not yet: the HAL's default adapter is used */
+  /* Hand it on to our own (ACPI) PDO: the HAL's adapter. The chip addresses RAM 1:1 (no
+     SYSMMU on this channel) and isn't cache-coherent (PCW0 has no _CCA), which that adapter
+     handles. */
+  WDFDEVICE parent = (WDFDEVICE)Context;
+
+  return IoGetDmaAdapter(WdfDeviceWdmGetPhysicalDevice(parent), DeviceDescriptor, NumberOfMapRegisters);
 }
 
 static VOID
@@ -219,6 +223,7 @@ EvtChildResourcesQuery(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resources)
 {
   PDEVICE_CONTEXT parent = DeviceGetContext(ChildGetContext(Device)->Parent);
   CM_PARTIAL_RESOURCE_DESCRIPTOR d;
+  NTSTATUS status;
 
   if (parent->BarSize == 0) {
     return STATUS_SUCCESS;
@@ -229,6 +234,17 @@ EvtChildResourcesQuery(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resources)
   d.Flags = CM_RESOURCE_MEMORY_READ_WRITE;
   d.u.Memory.Start.QuadPart = (LONGLONG)parent->BarAddress;
   d.u.Memory.Length = (ULONG)parent->BarSize;
+  status = WdfCmResourceListAppendDescriptor(Resources, &d);
+  if (!NT_SUCCESS(status) || !parent->ShareIrq) {
+    return status;
+  }
+  RtlZeroMemory(&d, sizeof(d));
+  d.Type = CmResourceTypeInterrupt;
+  d.ShareDisposition = CmResourceShareShared;
+  d.Flags = CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE;
+  d.u.Interrupt.Level = PCIE_GSIV;
+  d.u.Interrupt.Vector = PCIE_GSIV;
+  d.u.Interrupt.Affinity = (KAFFINITY)-1;
   return WdfCmResourceListAppendDescriptor(Resources, &d);
 }
 
@@ -257,6 +273,16 @@ EvtChildResourceRequirementsQuery(_In_ WDFDEVICE Device, _In_ WDFIORESREQLIST Re
   d.u.Memory.MinimumAddress.QuadPart = (LONGLONG)parent->BarAddress;
   d.u.Memory.MaximumAddress.QuadPart = (LONGLONG)(parent->BarAddress + parent->BarSize - 1);
   status = WdfIoResourceListAppendDescriptor(list, &d);
+  if (NT_SUCCESS(status) && parent->ShareIrq) {
+    /* The controller's line, shared with the bus (which clears the MSI status). */
+    RtlZeroMemory(&d, sizeof(d));
+    d.Type = CmResourceTypeInterrupt;
+    d.ShareDisposition = CmResourceShareShared;
+    d.Flags = CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE;
+    d.u.Interrupt.MinimumVector = PCIE_GSIV;
+    d.u.Interrupt.MaximumVector = PCIE_GSIV;
+    status = WdfIoResourceListAppendDescriptor(list, &d);
+  }
   if (NT_SUCCESS(status)) {
     status = WdfIoResourceRequirementsListAppendIoResList(Requirements, list);
   }
@@ -394,7 +420,12 @@ EvtIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
   }
   WRITE_REGISTER_ULONG((PULONG)(ctx->Elbi + ELBI_IRQ_PULSE), pulse);
   InterlockedIncrement(&ctx->IrqCount);
-  return TRUE;
+  /*
+   * Shared with the child: return FALSE so Windows also calls the child's ISR (its driver
+   * checks its own chip). If the child's ISR ran first and claimed it, the line stays up
+   * until this runs and clears the controller, so nothing is lost.
+   */
+  return ctx->ShareIrq ? FALSE : TRUE;
 }
 
 /* Every 2 s at PASSIVE_LEVEL (one-shot timer that restarts itself: passive timers can't be
@@ -586,6 +617,20 @@ EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
   ctx = DeviceGetContext(device);
   RtlZeroMemory(ctx, sizeof(*ctx));
   KeInitializeSpinLock(&ctx->CfgLock);
+  ctx->ShareIrq = TRUE;
+  {
+    WDFKEY key;
+    UNICODE_STRING name;
+    ULONG v;
+
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(device, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+      RtlInitUnicodeString(&name, L"ChildIrq");
+      if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v))) {
+        ctx->ShareIrq = (v != 0);
+      }
+      WdfRegistryClose(key);
+    }
+  }
 
   {
     WDF_INTERRUPT_CONFIG ic;

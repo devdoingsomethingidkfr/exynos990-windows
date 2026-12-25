@@ -300,3 +300,11 @@ no MSI until it gets its first stage: R8sProbe now does mhi_fw_load_bhi with the
 512 KB of the phone's own /vendor/firmware/qca6390/amss20.bin (Pull-WifiFw.ps1;
 Probe-Wifi copies it to \EFI\r8s\amss.bin) and logs BHI status / execenv / MSI status.
 (The earlier BHI_INTVEC write used 0x3C; BHI_INTVEC is 0x20.)
+
+### Step 3c: the child gets the interrupt and DMA (for Qualcomm's driver)
+
+The QCA6390 child now also gets GSIV 346 (level, shared) as an interrupt resource, and
+its BUS_INTERFACE_STANDARD GetDmaAdapter hands on to the parent's PDO (the HAL adapter:
+1:1 addresses, not cache-coherent). The bus ISR clears the controller and returns FALSE
+so the child's ISR runs too. ChildIrq = 0 (DWORD, bus device's Device Parameters) turns
+the sharing off.
