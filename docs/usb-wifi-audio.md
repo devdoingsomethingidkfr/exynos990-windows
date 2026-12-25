@@ -290,3 +290,13 @@ ELBI IRQ_PULSE and PCIE_MSI_INTR0_STATUS and counts; after the interrupt is conn
 resets the chip's MHI once (the chip answers with an MSI). Registry: IrqCount, MsiCount,
 MsiStatusSeen, MhiStatusBefore. Next: give the child the shared line for Qualcomm's driver.
 Needs the UEFI with the new _CRS: with an older one r8spcie's interrupt has no resource.
+
+### Step 3: what the chip does after reset (2026-12-25)
+
+After PCIE_SOC_WAKE + PCIE_SOC_GLOBAL_RESET the chip answers: MHICTRL.RESET clears within
+1 ms, MHISTATUS goes 0000FF04 -> 0, BHI execenv 0 (boot ROM / PBL). MHIVER reads
+DEADBEEF even then (unimplemented register, not "asleep"). In the boot ROM the chip sends
+no MSI until it gets its first stage: R8sProbe now does mhi_fw_load_bhi with the first
+512 KB of the phone's own /vendor/firmware/qca6390/amss20.bin (Pull-WifiFw.ps1;
+Probe-Wifi copies it to \EFI\r8s\amss.bin) and logs BHI status / execenv / MSI status.
+(The earlier BHI_INTVEC write used 0x3C; BHI_INTVEC is 0x20.)

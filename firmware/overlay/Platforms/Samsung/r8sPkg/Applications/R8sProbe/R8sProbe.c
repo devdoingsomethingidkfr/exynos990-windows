@@ -23,6 +23,7 @@
 #include <Library/UefiLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
+#include <Library/CacheMaintenanceLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/IoLib.h>
@@ -597,6 +598,16 @@ PcieTrain (
 //
 #define PCIE_MEM       0x11000000
 #define PCIE_MEM_MAX   0x00D00000      // up to 0x11D00000 (the ECAM test window)
+// MHI BHI registers (offsets from BHIOFF; Linux drivers/bus/mhi/common.h)
+#define BHI_IMGADDR_LOW     0x08
+#define BHI_IMGADDR_HIGH    0x0C
+#define BHI_IMGSIZE         0x10
+#define BHI_IMGTXDB         0x18
+#define BHI_INTVEC          0x20
+#define BHI_EXECENV         0x28
+#define BHI_STATUS          0x2C
+#define BHI_ERRCODE         0x30
+#define SBL_SIZE            0x80000     // QCA6390: the boot ROM loads the first 512 KB of amss.bin
 #define DBI_MSI_ADDR_LO     0x820
 #define DBI_MSI_ADDR_HI     0x824
 #define DBI_MSI_INTR0_EN    0x828
@@ -690,27 +701,67 @@ PcieMsiSetupAndTest (
        R32 (PCIE_MEM + 0x38), R32 (PCIE_MEM + 0x48), Bhi);
   if ((Bhi != 0) && (Bhi + 0x40 <= BarSize)) {
     Log (L"  BHI before: execenv %08x status %08x\n", R32 (PCIE_MEM + Bhi + 0x28), R32 (PCIE_MEM + Bhi + 0x2C));
-    W32 (PCIE_MEM + Bhi + 0x3C, 0);                                  // BHI_INTVEC = vector 0
+    W32 (PCIE_MEM + Bhi + BHI_INTVEC, 0);                            // vector 0 for BHI events
   }
   W32 (PCIE_MEM + 0x38, R32 (PCIE_MEM + 0x38) | BIT1);              // MHICTRL.MHI_RESET
-  {
-    UINT32  LastStatus = 0xFFFFFFFF, LastEe = 0xFFFFFFFF, Now, Ee;
+  for (i = 0; (i < 100) && (R32 (PCIE_MEM + 0x38) & BIT1); i++) {
+    gBS->Stall (1000);
+  }
+  Log (L"  MHI reset done after %u ms: MHISTATUS %08x, execenv %08x (0 = boot ROM)\n", i, R32 (PCIE_MEM + 0x48),
+       ((Bhi != 0) && (Bhi + 0x40 <= BarSize)) ? R32 (PCIE_MEM + Bhi + BHI_EXECENV) : 0xFFFFFFFF);
 
-    for (i = 0; i < 2000; i++) {
-      St  = R32 (PCIE_DBI + DBI_MSI_INTR0_STAT);
-      Now = R32 (PCIE_MEM + 0x48);
-      Ee  = ((Bhi != 0) && (Bhi + 0x40 <= BarSize)) ? R32 (PCIE_MEM + Bhi + 0x28) : 0;
-      if ((Now != LastStatus) || (Ee != LastEe)) {
-        Log (L"    %4u ms: MHISTATUS %08x MHICTRL %08x BHI execenv %08x\n", i, Now, R32 (PCIE_MEM + 0x38), Ee);
-        LastStatus = Now;
-        LastEe     = Ee;
+  //
+  // In the boot ROM the chip sends nothing until it is given its first stage (SBL): Linux
+  // mhi_fw_load_bhi. The first 512 KB of the phone's own amss.bin (\EFI\r8s\amss.bin on
+  // the ESP, Probe-Wifi copies it) go into a buffer below 4 GB, cleaned to RAM (the chip
+  // isn't cache-coherent here); BHI gets its address and size and a session id. The chip
+  // reads it by DMA, starts it, and reports the new stage with an MSI on BHI_INTVEC.
+  //
+  if ((Bhi != 0) && (Bhi + 0x40 <= BarSize)) {
+    EFI_FILE_PROTOCOL     *Fw = NULL;
+    EFI_PHYSICAL_ADDRESS  Img = 0xFFFFFFFF;
+    UINTN                 Len = SBL_SIZE;
+    UINT32                Bs = 0, LastBs = 0xFFFFFFFF, LastEe = 0xFFFFFFFF, Ee;
+
+    if ((mRoot == NULL) || EFI_ERROR (mRoot->Open (mRoot, &Fw, L"\\EFI\\r8s\\amss.bin", EFI_FILE_MODE_READ, 0))) {
+      Log (L"  SBL: no \\EFI\\r8s\\amss.bin on the ESP (Probe-Wifi copies it from <work folder>\\wifi-fw)\n");
+    } else if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, EFI_SIZE_TO_PAGES (SBL_SIZE), &Img))) {
+      Log (L"  SBL: no buffer\n");
+      Fw->Close (Fw);
+    } else {
+      ZeroMem ((VOID *)(UINTN)Img, SBL_SIZE);
+      Fw->Read (Fw, &Len, (VOID *)(UINTN)Img);
+      Fw->Close (Fw);
+      WriteBackDataCacheRange ((VOID *)(UINTN)Img, SBL_SIZE);
+      Log (L"  SBL: %u bytes at %08x, starts %08x\n", (UINT32)Len, (UINT32)Img, *(UINT32 *)(UINTN)Img);
+
+      W32 (PCIE_DBI + DBI_MSI_INTR0_STAT, 0xFFFFFFFF);
+      W32 (PCIE_MEM + Bhi + BHI_STATUS, 0);
+      W32 (PCIE_MEM + Bhi + BHI_IMGADDR_HIGH, (UINT32)RShiftU64 (Img, 32));
+      W32 (PCIE_MEM + Bhi + BHI_IMGADDR_LOW, (UINT32)Img);
+      W32 (PCIE_MEM + Bhi + BHI_IMGSIZE, (UINT32)Len);
+      W32 (PCIE_MEM + Bhi + BHI_IMGTXDB, 0x5A5A1234 & 0x3FFFFFFF);  // session id (seq-num mask)
+      for (i = 0; i < 3000; i++) {
+        Bs  = R32 (PCIE_MEM + Bhi + BHI_STATUS);
+        Ee  = R32 (PCIE_MEM + Bhi + BHI_EXECENV);
+        St  = R32 (PCIE_DBI + DBI_MSI_INTR0_STAT);
+        if ((Bs != LastBs) || (Ee != LastEe)) {
+          Log (L"    %4u ms: BHI status %08x (bits 31:30: 2 ok, 3 error) execenv %08x errcode %08x MHISTATUS %08x MSI %08x\n",
+               i, Bs, Ee, R32 (PCIE_MEM + Bhi + BHI_ERRCODE), R32 (PCIE_MEM + 0x48), St);
+          LastBs = Bs;
+          LastEe = Ee;
+        }
+        if (((Bs >> 30) & 3) == 3) {
+          break;                                                     // the boot ROM refused it
+        }
+        if ((St != 0) && (((Bs >> 30) & 3) == 2)) {
+          break;                                                     // loaded, and the MSI came
+        }
+        gBS->Stall (1000);
       }
-      if (St != 0) {
-        break;
-      }
-      gBS->Stall (1000);
     }
   }
+  St = R32 (PCIE_DBI + DBI_MSI_INTR0_STAT);
   Pulse = R32 (PCIE_ELBI + ELBI_IRQ_PULSE);
   Log (L"  MSI test: INTR0 status %08x after %u ms, ELBI pulse %08x (bit 29 = MSI) -> %a\n", St, i, Pulse,
        (St != 0) ? "the chip CAN interrupt" : "no MSI seen");

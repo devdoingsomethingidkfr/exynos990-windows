@@ -85,6 +85,15 @@ try {
     [IO.File]::WriteAllText($cfgLocal, $text, [Text.Encoding]::ASCII)
     Invoke-Adb push $cfgLocal /tmp/esp/r8s-probe.cfg | Out-Null
     Remove-Item $cfgLocal
+    # The chip's own firmware (Pull-WifiFw.ps1): the probe hands its first 512 KB (SBL) to the boot ROM.
+    $fw = Get-ChildItem (Join-Path $script:DefaultDataDir "wifi-fw") -Filter "*amss*.bin" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($fw) {
+        Write-Host "Copying $($fw.Name) to the esp (\EFI\r8s\amss.bin)"
+        Invoke-PhoneShell "mkdir -p /tmp/esp/EFI/r8s" | Out-Null
+        Invoke-Adb push $fw.FullName /tmp/esp/EFI/r8s/amss.bin | Out-Null
+    } else {
+        Write-Host "No <work folder>\wifi-fw\*amss*.bin (run Pull-WifiFw.ps1): the probe skips the firmware step." -ForegroundColor Yellow
+    }
     Invoke-PhoneShell "rm -f /tmp/esp/r8s-probe.txt" | Out-Null
     Write-Host (Invoke-PhoneShell "ls -l /tmp/esp/r8s-probe.cfg /tmp/esp/EFI/r8s/ 2>&1")
 } finally {

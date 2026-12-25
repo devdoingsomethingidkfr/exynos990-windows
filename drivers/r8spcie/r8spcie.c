@@ -434,7 +434,7 @@ EvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STA
   bhi = READ_REGISTER_ULONG((PULONG)(ctx->Bar + 0x28));
   SetValue(Device, L"MhiStatusBefore", READ_REGISTER_ULONG((PULONG)(ctx->Bar + 0x48)));
   if (bhi != 0 && bhi + 0x40 <= ctx->BarSize) {
-    WRITE_REGISTER_ULONG((PULONG)(ctx->Bar + bhi + 0x3C), 0);       /* BHI_INTVEC = vector 0 */
+    WRITE_REGISTER_ULONG((PULONG)(ctx->Bar + bhi + 0x20), 0);       /* BHI_INTVEC = vector 0 */
   }
   WRITE_REGISTER_ULONG((PULONG)(ctx->Bar + 0x38),
                        READ_REGISTER_ULONG((PULONG)(ctx->Bar + 0x38)) | 0x2);   /* MHI_RESET */
