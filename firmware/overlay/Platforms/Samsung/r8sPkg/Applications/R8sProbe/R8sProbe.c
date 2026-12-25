@@ -679,8 +679,11 @@ BhiTry (
       LastBs = Bs;
       LastEe = Ee;
     }
-    if (St != 0) {
-      break;
+    if ((St != 0) && (((Bs >> 30) & 3) == 2)) {
+      break;                                                         // loaded, and its MSI came
+    }
+    if ((St != 0) && (i > 50)) {
+      break;                                                         // error reported with an MSI
     }
     gBS->Stall (1000);
   }
@@ -797,13 +800,11 @@ PcieMsiSetupAndTest (
   Log (L"  root port: cmd %08x BAR0 %08x BAR1 %08x; endpoint cmd %08x\n", R32 (PCIE_DBI + 0x04),
        R32 (PCIE_DBI + 0x10), R32 (PCIE_DBI + 0x14), R32 (PCIE_CFG + 0x04));
   if ((Bhi != 0) && (Bhi + 0x40 <= BarSize)) {
+    // All three always: the chip also raises vector 0 to report a failed load, so an MSI
+    // alone doesn't mean success (first run stopped after A because of that).
     St  = BhiTry (Bhi, L"\\EFI\\r8s\\amss.bin", 0xFFFFFFFF, "A (phone amss.bin)");
-    if (St == 0) {
-      St = BhiTry (Bhi, L"\\EFI\\r8s\\wlanfw.bin", 0xFFFFFFFF, "B (Windows wlanfw.bin)");
-    }
-    if (St == 0) {
-      St = BhiTry (Bhi, L"\\EFI\\r8s\\amss.bin", 0x9FFFFFFF, "C (amss.bin, low buffer)");
-    }
+    St |= BhiTry (Bhi, L"\\EFI\\r8s\\wlanfw.bin", 0xFFFFFFFF, "B (Windows wlanfw.bin)");
+    St |= BhiTry (Bhi, L"\\EFI\\r8s\\amss.bin", 0x9FFFFFFF, "C (amss.bin, low buffer)");
   }
   St = R32 (PCIE_DBI + DBI_MSI_INTR0_STAT);
   if ((Bhi != 0) && (Bhi + 0x40 <= BarSize)) {
