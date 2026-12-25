@@ -465,7 +465,6 @@ EvtChildPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw, _
     p.FullySpecified.Irql = (KIRQL)r->u.Interrupt.Level;
     p.FullySpecified.InterruptMode = (r->Flags & CM_RESOURCE_INTERRUPT_LATCHED) ? Latched : LevelSensitive;
     p.FullySpecified.ProcessorEnableMask = r->u.Interrupt.Affinity;
-    p.FullySpecified.Group = r->u.Interrupt.Group;
     status = IoConnectInterruptEx(&p);
     SetValue(cctx->Parent, L"ChildClearIsr", NT_SUCCESS(status) ? 1 : (ULONG)status);
     if (!NT_SUCCESS(status)) {
