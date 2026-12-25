@@ -64,21 +64,21 @@ IMG="$TMP/$ESP_NAME.img"
 truncate -s 1024M "$IMG"
 mkfs.fat -F 32 -S 4096 -n ESP "$IMG" >/dev/null
 export MTOOLS_SKIP_CHECK=1
-mmd   -i "$IMG" ::/EFI ::/EFI/Boot
-mcopy -i "$IMG" "$SHELL_EFI"        ::/EFI/Boot/bootaa64.efi
-mcopy -i "$IMG" "$TMP/startup.nsh"  ::/startup.nsh
-mcopy -i "$IMG" "$TMP/r8s-woa-esp.txt" ::/r8s-woa-esp.txt
+mmd -D s -i "$IMG" ::/EFI ::/EFI/Boot
+mcopy -D o -i "$IMG" "$SHELL_EFI"        ::/EFI/Boot/bootaa64.efi
+mcopy -D o -i "$IMG" "$TMP/startup.nsh"  ::/startup.nsh
+mcopy -D o -i "$IMG" "$TMP/r8s-woa-esp.txt" ::/r8s-woa-esp.txt
 if [[ -f "$DIAG_EFI" ]]; then
-  mmd   -i "$IMG" ::/EFI/r8s
-  mcopy -i "$IMG" "$DIAG_EFI" ::/EFI/r8s/R8sDiag.efi
+  mmd -D s -i "$IMG" ::/EFI/r8s
+  mcopy -D o -i "$IMG" "$DIAG_EFI" ::/EFI/r8s/R8sDiag.efi
 fi
 if [[ -f "$PROBE_EFI" ]]; then
-  mmd   -i "$IMG" ::/EFI/r8s 2>/dev/null || true
-  mcopy -i "$IMG" "$PROBE_EFI" ::/EFI/r8s/R8sProbe.efi
+  mmd -D s -i "$IMG" ::/EFI/r8s </dev/null 2>/dev/null || true
+  mcopy -D o -i "$IMG" "$PROBE_EFI" ::/EFI/r8s/R8sProbe.efi
 fi
 if [[ -f "$TRACE_EFI" ]]; then
-  mmd   -i "$IMG" ::/EFI/r8s 2>/dev/null || true
-  mcopy -i "$IMG" "$TRACE_EFI" ::/EFI/r8s/R8sTrace.efi
+  mmd -D s -i "$IMG" ::/EFI/r8s </dev/null 2>/dev/null || true
+  mcopy -D o -i "$IMG" "$TRACE_EFI" ::/EFI/r8s/R8sTrace.efi
 fi
 mdir  -i "$IMG" -/ ::/
 
