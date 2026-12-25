@@ -37,6 +37,9 @@ try {
     Invoke-Adb push $Drivers /tmp/esp/r8s/ | Out-Null
     Invoke-PhoneShell "[ -d /tmp/esp/r8s/drivers ] || mv /tmp/esp/r8s/$(Split-Path $Drivers -Leaf) /tmp/esp/r8s/drivers; true" | Out-Null
     Invoke-Adb push $tmp /tmp/esp/r8s-install-drivers.cmd | Out-Null
+    foreach ($c in Get-ChildItem "$PSScriptRoot\esp\*.cmd" -ErrorAction SilentlyContinue) {
+        Invoke-Adb push $c.FullName "/tmp/esp/$($c.Name)" | Out-Null      # r8s-kdnet-on/off.cmd
+    }
     $rta = Join-Path $PSScriptRoot "dualboot\Restart-To-Android.ps1"
     if (Test-Path $rta) {
         Invoke-PhoneShell "mkdir -p /tmp/esp/r8s/dualboot" | Out-Null
