@@ -30,11 +30,18 @@ try {
         if ($exists -ne "yes") { Write-Host "($f not found on the ESP)"; continue }
         Invoke-Adb pull "/tmp/esp/$f" (Join-Path $dest $f) | Out-Null
     }
+    # Crash dumps copied there by S:\dump.cmd (binary: listed, not printed).
+    $dumps = Invoke-PhoneShell "ls /tmp/esp/r8s-dumps 2>/dev/null"
+    foreach ($d in ($dumps -split "`n" | ? { $_ -match '\.dmp$' })) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $dest "dumps") | Out-Null
+        Invoke-Adb pull "/tmp/esp/r8s-dumps/$($d.Trim())" (Join-Path $dest "dumps\$($d.Trim())") | Out-Null
+        Write-Host "crash dump: dumps\$($d.Trim())"
+    }
     Invoke-PhoneShell "rm -f /tmp/esp/r8s-winlog-new; sync" | Out-Null
 }
 finally { Invoke-PhoneShell "umount /tmp/esp" | Out-Null }
 
-foreach ($f in Get-ChildItem $dest -File) {
+foreach ($f in Get-ChildItem $dest -File -Filter *.txt) {
     Write-Host "`n===== $($f.Name) =====" -ForegroundColor Cyan
     # The Shell writes UCS-2 or ASCII depending on version; let PowerShell detect it.
     Get-Content $f.FullName | Select-Object -Last 80 | Out-Host
