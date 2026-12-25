@@ -60,6 +60,14 @@
 #include <Guid/EventGroup.h>
 #include <IndustryStandard/Acpi.h>
 
+//
+// R8S_PARK_ENABLED: 0 builds the plain UEFI (Windows gets 1 core; r8s-cores.cfg is
+// ignored), 1 the "cores" UEFI (Mu-<device>-cores.img). build.sh builds both.
+//
+#ifndef R8S_PARK_ENABLED
+#define R8S_PARK_ENABLED  1
+#endif
+
 #ifndef R8S_PARK_MASK
 #define R8S_PARK_MASK  0x3E
 #endif
@@ -575,6 +583,10 @@ R8sParkDxeInitialize (
   IN EFI_SYSTEM_TABLE  *SystemTable
   )
 {
+  if (!R8S_PARK_ENABLED) {
+    return EFI_SUCCESS;                     // plain image: no core start-up at all
+  }
+
   return gBS->CreateEventEx (
                 EVT_NOTIFY_SIGNAL,
                 TPL_CALLBACK,

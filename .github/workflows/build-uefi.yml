@@ -76,6 +76,7 @@ jobs:
           name: Mu-${{ matrix.device }}-${{ github.event.inputs.target || 'RELEASE' }}
           path: |
             out/Mu-${{ matrix.device }}.img
+            out/Mu-${{ matrix.device }}-cores.img
             out/Mu-${{ matrix.device }}-odin.tar.md5
             out/esp-${{ matrix.device }}.img.gz
             out/R8sProbe.efi

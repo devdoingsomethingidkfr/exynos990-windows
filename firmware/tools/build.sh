@@ -66,10 +66,23 @@ if [[ $INSTALL_DEPS -eq 1 ]]; then
   (cd "$MU" && ./setup_env.sh -p apt)
 fi
 
-echo "==> Building $DEVICE ($TARGET)"
-(cd "$MU" && python3 build_uefi.py -d "$DEVICE" -r "$TARGET")
+# Two images: Mu-$DEVICE.img without the CPU fix (1 core), Mu-$DEVICE-cores.img with it
+# (R8sParkDxe starts the secondary cores: 6 on r8s). Same everything else.
+PARK_C="$(find "$MU/Platforms/Samsung/${DEVICE}Pkg" -name R8sParkDxe.c | head -n1)"
+set_park() { sed -i "s/^#define R8S_PARK_ENABLED  [01]$/#define R8S_PARK_ENABLED  $1/" "$PARK_C"; grep -q "R8S_PARK_ENABLED  $1$" "$PARK_C"; }
 
+echo "==> Building $DEVICE ($TARGET), with the CPU fix"
+set_park 1
+(cd "$MU" && python3 build_uefi.py -d "$DEVICE" -r "$TARGET")
+cp -v "$MU/Mu-$DEVICE.img" "$ROOT/out/Mu-$DEVICE-cores.img"
+
+echo "==> Building $DEVICE ($TARGET), without the CPU fix"
+set_park 0
+touch "$PARK_C"
+(cd "$MU" && python3 build_uefi.py -d "$DEVICE" -r "$TARGET")
 cp -v "$MU/Mu-$DEVICE.img" "$ROOT/out/Mu-$DEVICE.img"
+cmp -s "$ROOT/out/Mu-$DEVICE.img" "$ROOT/out/Mu-$DEVICE-cores.img" && { echo "The two images are identical: the CPU fix switch didn't take"; exit 1; }
+set_park 1
 
 echo "==> Packing Odin tar (AP slot, writes BOOT)"
 ODIN_DIR="$(mktemp -d)"
@@ -90,7 +103,7 @@ ESP_NAME="esp-$DEVICE" "$ROOT/firmware/tools/make-esp.sh" "$SHELL_EFI" "$DIAG_EF
 
 # The Wi-Fi probe on its own too: Probe-Wifi.ps1 copies it to an ESP that predates it.
 [[ -f "$PROBE_EFI" ]] && cp "$PROBE_EFI" "$ROOT/out/R8sProbe.efi"
-SUMS=("Mu-$DEVICE.img" "Mu-$DEVICE-odin.tar.md5" "esp-$DEVICE.img.gz")
+SUMS=("Mu-$DEVICE.img" "Mu-$DEVICE-cores.img" "Mu-$DEVICE-odin.tar.md5" "esp-$DEVICE.img.gz")
 [[ -f "$ROOT/out/R8sProbe.efi" ]] && SUMS+=(R8sProbe.efi)
 (cd "$ROOT/out" && sha256sum "${SUMS[@]}" | tee SHA256SUMS)
 echo "==> Done: $ROOT/out/Mu-$DEVICE.img, $ROOT/out/Mu-$DEVICE-odin.tar.md5"

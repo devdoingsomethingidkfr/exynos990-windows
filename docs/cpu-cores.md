@@ -52,3 +52,13 @@ changed from EL1; presenting a common feature set would need code at EL2.
 the topology: Windows rejects the M5 cores' feature set. The ID registers can only be
 changed at EL2, and on this phone every core reaches UEFI and Windows in EL1 with
 Samsung's firmware above it, so the M5 cores stay unused: Windows gets 6 cores.
+
+## Two UEFI images (since 2026-12-25)
+
+Each UEFI build now gives two images:
+
+- `Mu-<device>.img`: no CPU fix. R8sParkDxe does nothing (r8s-cores.cfg is ignored), so
+  Windows runs on 1 core.
+- `Mu-<device>-cores.img`: with the CPU fix (6 cores on r8s; Set-Cores.ps1 works).
+
+`Update-Phone.ps1` flashes the plain one; `Update-Phone.ps1 -Cores` the CPU-fix one.
