@@ -165,11 +165,9 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "SAMSUN", "S5E9830 ", 4)
             Name (_HID, "RWOA0008")
             Name (_UID, 0)
 
-            // Hidden: on a normal boot nothing powers the QCA6390 or brings up the PCIe
-            // link (only the one-shot R8sProbe does), so r8spcie's CFG0 read never
-            // completes and Windows hangs at "Starting device". Re-enable (0x0F) only
-            // once a UEFI driver does the bring-up on every boot.
-            Method (_STA, 0, NotSerialized) { Return (0x00) }
+            // r8spcie only reads CFG0 when R8sProbe ("wifi boot") brought the link up on
+            // this boot (UEFI variable R8sPcieUp); otherwise it leaves the hardware alone.
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
 
             Name (_CRS, ResourceTemplate ()
             {

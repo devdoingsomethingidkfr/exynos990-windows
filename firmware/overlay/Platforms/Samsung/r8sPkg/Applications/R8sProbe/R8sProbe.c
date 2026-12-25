@@ -22,6 +22,7 @@
 #include <PiDxe.h>
 #include <Library/UefiLib.h>
 #include <Library/UefiBootServicesTableLib.h>
+#include <Library/UefiRuntimeServicesTableLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/IoLib.h>
@@ -125,6 +126,12 @@ Log (
   }
 }
 
+//
+// Set for Windows when the bring-up worked (link up, QCA6390 answering): r8spcie.sys reads
+// it and only touches the PCIe config window when it's there (else that read hangs).
+//
+STATIC EFI_GUID  mR8sPcieVarGuid = { 0x7a3c2e51, 0x9b44, 0x4d0e, { 0x8f, 0x21, 0x6c, 0x5a, 0x0b, 0x13, 0xd9, 0xe2 } };
+
 STATIC
 VOID
 OpenFiles (
@@ -156,7 +163,11 @@ OpenFiles (
     while (Size > 0 && (Mode[Size - 1] == '\n' || Mode[Size - 1] == '\r' || Mode[Size - 1] == ' ')) {
       Mode[--Size] = 0;
     }
-    Cfg->Delete (Cfg);             // closes it too
+    if (AsciiStrStr (Mode, "boot") == NULL) {
+      Cfg->Delete (Cfg);           // one-shot: closes it too
+    } else {
+      Cfg->Close (Cfg);            // "wifi boot": kept, so the bring-up runs on every boot
+    }
     mRoot->Flush (mRoot);
   }
 
@@ -603,6 +614,11 @@ PcieReadEndpoint (
   gBS->Stall (100);
 
   Id = R32 (PCIE_CFG);
+  if (Id == 0x110117CB) {
+    EFI_STATUS  St = gRT->SetVariable (L"R8sPcieUp", &mR8sPcieVarGuid,
+                       EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS, sizeof (Id), &Id);
+    Log (L"  R8sPcieUp variable for Windows: %r\n", St);
+  }
   Log (L"  endpoint: vendor %04x device %04x%s\n", Id & 0xFFFF, Id >> 16,
        (Id == 0x110117CB) ? L"  = Qualcomm QCA6390 (Windows: PCI\\VEN_17CB&DEV_1101)" : L"");
   for (i = 0; i < 0x40; i += 16) {
@@ -730,7 +746,7 @@ R8sProbeMain (
   UINT32      i;
 
   OpenFiles (ImageHandle, Mode, sizeof (Mode));
-  Wifi = (AsciiStrCmp (Mode, "wifi") == 0);
+  Wifi = (AsciiStrnCmp (Mode, "wifi", 4) == 0);   // "wifi" (once) or "wifi boot" (every boot)
   Log (L"=== r8s-woa Wi-Fi probe, mode '%a' ===\n", Mode[0] ? Mode : "acpm");
 
   if (!MapIo (APM_SRAM & ~0xFFFULL, 0x39000, L"APM SRAM") || !MapIo (APM_MAILBOX, 0x1000, L"APM mailbox") ||

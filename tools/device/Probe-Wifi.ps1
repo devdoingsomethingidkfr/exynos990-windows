@@ -20,7 +20,8 @@
   this was added; this script adds the lines to an older one).
 #>
 param(
-    [ValidateSet("acpm", "wifi")][string]$Mode = "acpm",
+    [ValidateSet("acpm", "wifi", "boot")][string]$Mode = "acpm",
+    [switch]$Off,       # remove the cfg (stops "boot" mode)
     [string]$Probe = "",
     [switch]$Reboot
 )
@@ -48,6 +49,12 @@ endfor
 '@
 
 Invoke-PhoneShell "mkdir -p /tmp/esp; umount /tmp/esp 2>/dev/null; mount -t vfat /dev/block/by-name/esp /tmp/esp" | Out-Null
+if ($Off) {
+    Invoke-PhoneShell "rm -f /tmp/esp/r8s-probe.cfg; sync; umount /tmp/esp" | Out-Null
+    Write-Host "Probe off: it no longer runs at boot." -ForegroundColor Green
+    if ($Reboot) { Invoke-Adb reboot | Out-Null }
+    return
+}
 try {
     $has = Invoke-PhoneShell "[ -f /tmp/esp/EFI/r8s/R8sProbe.efi ] && echo yes || echo no"
     if ($Probe) {
@@ -74,7 +81,8 @@ try {
     Remove-Item $nshLocal -ErrorAction SilentlyContinue
 
     $cfgLocal = Join-Path $env:TEMP "r8s-probe.cfg"
-    [IO.File]::WriteAllText($cfgLocal, $Mode, [Text.Encoding]::ASCII)
+    $text = if ($Mode -eq "boot") { "wifi boot" } else { $Mode }
+    [IO.File]::WriteAllText($cfgLocal, $text, [Text.Encoding]::ASCII)
     Invoke-Adb push $cfgLocal /tmp/esp/r8s-probe.cfg | Out-Null
     Remove-Item $cfgLocal
     Invoke-PhoneShell "rm -f /tmp/esp/r8s-probe.txt" | Out-Null
@@ -86,6 +94,9 @@ try {
 Write-Host "`nProbe armed (mode $Mode). It runs on the next start of the phone's UEFI Shell, before Windows." -ForegroundColor Green
 if ($Mode -eq "wifi") {
     Write-Host "If the phone hangs at the probe: hold Volume Down + Power to restart; the probe won't run twice."
+}
+if ($Mode -eq "boot") {
+    Write-Host "Boot mode: the Wi-Fi bring-up runs on EVERY boot until you run .\Probe-Wifi.ps1 -Off from TWRP."
 }
 Write-Host "Afterwards: boot TWRP, run .\Pull-Logs.ps1 and look at r8s-probe.txt."
 if ($Reboot) { Invoke-Adb reboot | Out-Null }

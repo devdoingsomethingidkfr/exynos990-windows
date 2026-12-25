@@ -23,6 +23,7 @@
   UefiApplicationEntryPoint
   UefiLib
   UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
   DxeServicesTableLib
   MemoryAllocationLib
   BaseMemoryLib

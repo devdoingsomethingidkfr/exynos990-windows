@@ -246,3 +246,17 @@ any Windows driver.
 - [USB device class drivers included in Windows](https://learn.microsoft.com/windows-hardware/drivers/usbcon/supported-usb-classes) (UsbNcm).
 - [ACX audio class extensions](https://learn.microsoft.com/windows-hardware/drivers/audio/acx-audio-class-extensions-overview).
 
+
+### Every-boot bring-up and r8spcie (2026-12-25)
+
+r8spcie froze Windows when it started: it read CFG0 while the QCA6390 was unpowered and
+the link down (only the one-shot probe brings them up), and that read never completes.
+Now:
+
+- `Probe-Wifi.ps1 -Mode boot` writes `wifi boot`: R8sProbe keeps the cfg and does the
+  bring-up on every boot. `Probe-Wifi.ps1 -Off` stops it.
+- When the link is up and the ID is 17CB:1101, R8sProbe sets the volatile UEFI variable
+  `R8sPcieUp` {7A3C2E51-9B44-4D0E-8F21-6C5A0B13D9E2}.
+- r8spcie reads that variable first. Without it, it doesn't touch the hardware (registry
+  `LinkUp` = 0). With it, it reads CFG0 and writes `EndpointId` (LinkUp = 1).
+- PCW0 is visible again (_STA 0x0F).

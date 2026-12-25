@@ -17,6 +17,35 @@
 #define QCA_CFG_PHYSICAL_ADDRESS   0x11FFE000ULL
 #define QCA_CFG_LENGTH             0x2000
 
+/* Set by R8sProbe ("wifi boot" mode) only when it powered the QCA6390 and brought the
+   link up on this boot. Without it CFG0 must not be read: the read never completes. */
+static const GUID R8sPcieVarGuid = { 0x7a3c2e51, 0x9b44, 0x4d0e, { 0x8f, 0x21, 0x6c, 0x5a, 0x0b, 0x13, 0xd9, 0xe2 } };
+
+static VOID
+SetValue(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value)
+{
+  WDFKEY key;
+  UNICODE_STRING name;
+
+  if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE,
+                                          WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+    RtlInitUnicodeString(&name, Name);
+    (VOID)WdfRegistryAssignULong(key, &name, Value);
+    WdfRegistryClose(key);
+  }
+}
+
+static BOOLEAN
+LinkUpThisBoot(VOID)
+{
+  UNICODE_STRING name;
+  ULONG value = 0, length = sizeof(value);
+
+  RtlInitUnicodeString(&name, L"R8sPcieUp");
+  return NT_SUCCESS(ExGetFirmwareEnvironmentVariable(&name, (LPGUID)&R8sPcieVarGuid, &value, &length, NULL)) &&
+         value == QCA6390_ID;
+}
+
 typedef struct _DEVICE_CONTEXT {
   PVOID CfgBase;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
@@ -95,6 +124,12 @@ EvtDevicePrepareHardware(
 
   UNREFERENCED_PARAMETER(ResourcesRaw);
 
+  if (!LinkUpThisBoot()) {
+    SetValue(Device, L"LinkUp", 0);     /* nothing brought the link up: don't touch it */
+    return STATUS_SUCCESS;
+  }
+  SetValue(Device, L"LinkUp", 1);
+
   for (index = 0; index < count; index++) {
     PCM_PARTIAL_RESOURCE_DESCRIPTOR resource =
       WdfCmResourceListGetDescriptor(ResourcesTranslated, index);
@@ -116,6 +151,7 @@ EvtDevicePrepareHardware(
     }
 
     endpointId = READ_REGISTER_ULONG((PULONG)context->CfgBase);
+    SetValue(Device, L"EndpointId", endpointId);
     if (endpointId != QCA6390_ID) {
       MmUnmapIoSpace(context->CfgBase, QCA_CFG_LENGTH);
       context->CfgBase = NULL;
