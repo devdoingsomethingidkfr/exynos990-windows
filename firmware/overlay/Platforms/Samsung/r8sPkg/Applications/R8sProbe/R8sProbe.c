@@ -659,6 +659,31 @@ PcieMsiSetupAndTest (
        (UINT32)Page, Ptr, (Hdr & (BIT7 << 16)) ? "64-bit" : "32-bit", 1U << Mmc, 1U << Mme,
        R32 (PCIE_CFG + Ptr) >> 16);
 
+  W32 (PCIE_CFG + Ptr + 0x0C, 0);                                    // per-vector mask (cap has PVM)
+
+  //
+  // The first run read MHIVER = DEADBEEF and MHICTRL.RESET stayed set: the chip's SoC wasn't
+  // running. Do what Linux ath11k does first (ath11k_pci_sw_reset): wake it
+  // (PCIE_SOC_WAKE 0x3004), pulse PCIE_SOC_GLOBAL_RESET (0x3008 bit 0, 10 ms each way),
+  // then give its boot ROM up to 2 s to come up before the MHI reset.
+  //
+  W32 (PCIE_MEM + 0x3004, 1);
+  gBS->Stall (5000);
+  Log (L"  SoC before reset: global reset %08x, MHIVER %08x\n", R32 (PCIE_MEM + 0x3008), R32 (PCIE_MEM + 0x8));
+  W32 (PCIE_MEM + 0x3008, R32 (PCIE_MEM + 0x3008) | BIT0);
+  gBS->Stall (10000);
+  W32 (PCIE_MEM + 0x3008, R32 (PCIE_MEM + 0x3008) & ~BIT0);
+  gBS->Stall (10000);
+  for (i = 0; i < 200; i++) {
+    if (R32 (PCIE_MEM + 0x8) != 0xDEADBEEF) {
+      break;
+    }
+    gBS->Stall (10000);
+  }
+  W32 (PCIE_MEM + 0x3004, 1);
+  Log (L"  SoC after reset (%u ms): global reset %08x, MHIVER %08x, cfg 04 %08x\n", i * 10,
+       R32 (PCIE_MEM + 0x3008), R32 (PCIE_MEM + 0x8), R32 (PCIE_CFG + 0x04));
+
   // Self-test through MHI.
   Bhi = R32 (PCIE_MEM + 0x28);
   Log (L"  MHI before: ver %08x ctrl %08x status %08x bhioff %08x\n", R32 (PCIE_MEM + 0x8),
@@ -668,12 +693,23 @@ PcieMsiSetupAndTest (
     W32 (PCIE_MEM + Bhi + 0x3C, 0);                                  // BHI_INTVEC = vector 0
   }
   W32 (PCIE_MEM + 0x38, R32 (PCIE_MEM + 0x38) | BIT1);              // MHICTRL.MHI_RESET
-  for (i = 0; i < 500; i++) {
-    St = R32 (PCIE_DBI + DBI_MSI_INTR0_STAT);
-    if (St != 0) {
-      break;
+  {
+    UINT32  LastStatus = 0xFFFFFFFF, LastEe = 0xFFFFFFFF, Now, Ee;
+
+    for (i = 0; i < 2000; i++) {
+      St  = R32 (PCIE_DBI + DBI_MSI_INTR0_STAT);
+      Now = R32 (PCIE_MEM + 0x48);
+      Ee  = ((Bhi != 0) && (Bhi + 0x40 <= BarSize)) ? R32 (PCIE_MEM + Bhi + 0x28) : 0;
+      if ((Now != LastStatus) || (Ee != LastEe)) {
+        Log (L"    %4u ms: MHISTATUS %08x MHICTRL %08x BHI execenv %08x\n", i, Now, R32 (PCIE_MEM + 0x38), Ee);
+        LastStatus = Now;
+        LastEe     = Ee;
+      }
+      if (St != 0) {
+        break;
+      }
+      gBS->Stall (1000);
     }
-    gBS->Stall (1000);
   }
   Pulse = R32 (PCIE_ELBI + ELBI_IRQ_PULSE);
   Log (L"  MSI test: INTR0 status %08x after %u ms, ELBI pulse %08x (bit 29 = MSI) -> %a\n", St, i, Pulse,
