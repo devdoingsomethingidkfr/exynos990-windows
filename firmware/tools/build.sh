@@ -40,7 +40,8 @@ fi
 echo "==> Checking out $MU_REF"
 git -C "$MU" fetch --all --tags --quiet
 git -C "$MU" checkout --quiet "$MU_REF"
-git -C "$MU" submodule update --init --recursive
+# --force: a WSL/Windows clone can show line-ending "changes" in nested submodules (gost-engine)
+git -C "$MU" submodule update --init --recursive --force
 
 echo "==> Resetting Samsung platforms, configs and ACPI to upstream before applying the overlay"
 git -C "$MU" checkout -- Platforms/Samsung Resources/Configs

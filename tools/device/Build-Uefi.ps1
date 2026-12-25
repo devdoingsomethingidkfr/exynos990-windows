@@ -44,6 +44,7 @@ $outWsl = (& wsl.exe -d $distro -- wslpath -a ($outWin -replace '\\', '/')).Trim
 $script = @"
 set -euo pipefail
 REPO=`$HOME/exynos990-windows
+git config --global core.autocrlf false
 if ! command -v git >/dev/null || ! command -v python3 >/dev/null; then
   echo '==> Installing git and python (asks for your Linux password)'
   sudo apt-get update -qq && sudo apt-get install -y git python3 python3-pip python3-venv
