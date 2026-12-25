@@ -121,6 +121,21 @@ static POWER_ACTION   gShutdownType = PowerActionNone;   /* from the S5 system p
 static BOOLEAN        gS5Seen, gLastChanceDone;
 static ULONG_PTR      *gBugCheckData;  /* ntoskrnl's KiBugCheckData, if exported */
 
+/*
+ * Loaded drivers, refreshed every 5 s at PASSIVE_LEVEL, so the bugcheck callback can name the
+ * code addresses it finds on the stack (Windows can't write a crash dump on this phone).
+ */
+typedef struct _R8S_MOD { ULONG64 Base; ULONG Size; char Name[28]; } R8S_MOD;
+#define R8S_MAX_MODS 320
+static R8S_MOD        gMods[R8S_MAX_MODS];
+static volatile LONG  gModCount;
+NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(ULONG Class, PVOID Info, ULONG Length, PULONG ReturnLength);
+typedef struct _R8S_RTL_MODULE {
+    HANDLE Section; PVOID MappedBase; PVOID ImageBase; ULONG ImageSize; ULONG Flags;
+    USHORT LoadOrderIndex; USHORT InitOrderIndex; USHORT LoadCount; USHORT OffsetToFileName;
+    UCHAR FullPathName[256];
+} R8S_RTL_MODULE;
+
 /* --- raw log access (no locking; callers serialise) ------------------- */
 
 static void
@@ -661,6 +676,94 @@ R8sLogTimer(_In_ WDFTIMER Timer)
     WdfWorkItemEnqueue(Ctx->WorkItem);     /* copy new text from the file (PASSIVE_LEVEL) */
 }
 
+static VOID
+R8sLogRefreshModules(VOID)
+{
+    ULONG          Need = 0, i, n, j;
+    PVOID          Buf;
+    R8S_RTL_MODULE *M;
+
+    ZwQuerySystemInformation(11 /* SystemModuleInformation */, &n, sizeof(n), &Need);
+    if (Need == 0) {
+        return;
+    }
+    Need += 4096;
+    Buf = ExAllocatePool2(POOL_FLAG_PAGED, Need, 'gls8');
+    if (Buf == NULL) {
+        return;
+    }
+    if (NT_SUCCESS(ZwQuerySystemInformation(11, Buf, Need, &Need))) {
+        n = *(ULONG *)Buf;
+        M = (R8S_RTL_MODULE *)((UCHAR *)Buf + sizeof(ULONG_PTR));
+        if (n > R8S_MAX_MODS) {
+            n = R8S_MAX_MODS;
+        }
+        gModCount = 0;
+        for (i = 0; i < n; i++) {
+            const UCHAR *Nm = M[i].FullPathName + (M[i].OffsetToFileName < 256 ? M[i].OffsetToFileName : 0);
+            gMods[i].Base = (ULONG64)(ULONG_PTR)M[i].ImageBase;
+            gMods[i].Size = M[i].ImageSize;
+            for (j = 0; j + 1 < sizeof(gMods[i].Name) && Nm[j] != 0; j++) {
+                gMods[i].Name[j] = (char)Nm[j];
+            }
+            gMods[i].Name[j] = 0;
+        }
+        gModCount = (LONG)n;
+    }
+    ExFreePoolWithTag(Buf, 'gls8');
+}
+
+static const R8S_MOD *
+R8sLogFindMod(ULONG64 A)
+{
+    LONG i;
+
+    for (i = 0; i < gModCount; i++) {
+        if (A >= gMods[i].Base && A - gMods[i].Base < gMods[i].Size) {
+            return &gMods[i];
+        }
+    }
+    return NULL;
+}
+
+/* At bugcheck: every value on the current stack that points into a loaded driver (return
+ * addresses, and the saved LR/PC of the trap frame). Pages are checked before reading. */
+static VOID
+R8sLogStackScan(DEVICE_CONTEXT *Ctx)
+{
+    char           Line[96], *P, *End = Line + sizeof(Line) - 1;
+    ULONG_PTR      Here = (ULONG_PTR)&Line, A, Stop = Here + 24 * 1024;
+    ULONG          Hits = 0;
+    const R8S_MOD *M;
+
+    for (A = Here & ~(ULONG_PTR)7; A < Stop && Hits < 48; A += 8) {
+        if (((A & (PAGE_SIZE - 1)) == 0 || A == (Here & ~(ULONG_PTR)7)) && !MmIsAddressValid((PVOID)A)) {
+            break;
+        }
+        M = R8sLogFindMod(*(ULONG64 *)A);
+        if (M == NULL) {
+            continue;
+        }
+        P = PutStr(Line, End, "[r8slog]   sp+");
+        P = PutHex(P, End, A - Here, 4);
+        P = PutStr(P, End, " ");
+        P = PutStr(P, End, M->Name);
+        P = PutStr(P, End, "+");
+        P = PutHex(P, End, *(ULONG64 *)A - M->Base, 6);
+        P = PutStr(P, End, "\r\n");
+        *P = '\0';
+        AppendLine(Ctx, Line, FALSE);
+        Hits++;
+    }
+    P = PutStr(Line, End, "[r8slog]   stack scan: ");
+    P = PutDec(P, End, Hits);
+    P = PutStr(P, End, " hits, drivers known ");
+    P = PutDec(P, End, (ULONG64)gModCount);
+    P = PutStr(P, End, "\r\n");
+    *P = '\0';
+    AppendLine(Ctx, Line, FALSE);
+}
+
 /*
  * The startup script writes to a normal file, X:\Windows\r8s-log.txt
  * (\SystemRoot\r8s-log.txt): cmd.exe redirection to a file always works,
@@ -678,6 +781,7 @@ R8sLogMirrorFile(_In_ WDFWORKITEM WorkItem)
     NTSTATUS          Status;
     static UCHAR      Buffer[16 * 1024];    /* work items run one at a time */
 
+    R8sLogRefreshModules();
     RtlInitUnicodeString(&Path, L"\\SystemRoot\\r8s-log.txt");
     InitializeObjectAttributes(&Oa, &Path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
     Status = ZwCreateFile(&File, GENERIC_READ | SYNCHRONIZE, &Oa, &Iosb, NULL, FILE_ATTRIBUTE_NORMAL,
@@ -730,9 +834,11 @@ R8sLogBugCheck(_In_ PVOID Buffer, _In_ ULONG Length)
         }
     }
 
-    P = PutStr(P, End, "\r\n[r8slog] restarting through the PMU in 15 s\r\n");
+    P = PutStr(P, End, "\r\n");
     *P = '\0';
     AppendLine(Ctx, Line, FALSE);
+    R8sLogStackScan(Ctx);
+    AppendLine(Ctx, "[r8slog] restarting through the PMU in 15 s\r\n", FALSE);
 
     /* Windows would restart with PSCI SYSTEM_RESET, which this firmware lacks: the screen would
      * stay up forever. Leave the stop code on screen for a while, then restart. */
