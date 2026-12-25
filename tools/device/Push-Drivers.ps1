@@ -37,8 +37,9 @@ try {
     Invoke-Adb push $Drivers /tmp/esp/r8s/ | Out-Null
     Invoke-PhoneShell "[ -d /tmp/esp/r8s/drivers ] || mv /tmp/esp/r8s/$(Split-Path $Drivers -Leaf) /tmp/esp/r8s/drivers; true" | Out-Null
     Invoke-Adb push $tmp /tmp/esp/r8s-install-drivers.cmd | Out-Null
+    Invoke-Adb push $tmp /tmp/esp/drv.cmd | Out-Null                        # short name: S:\drv.cmd
     foreach ($c in Get-ChildItem "$PSScriptRoot\esp\*.cmd" -ErrorAction SilentlyContinue) {
-        Invoke-Adb push $c.FullName "/tmp/esp/$($c.Name)" | Out-Null      # r8s-kdnet-on/off.cmd
+        Invoke-Adb push $c.FullName "/tmp/esp/$($c.Name)" | Out-Null      # kdon.cmd / kdoff.cmd (KDNET on/off)
     }
     $rta = Join-Path $PSScriptRoot "dualboot\Restart-To-Android.ps1"
     if (Test-Path $rta) {
@@ -50,4 +51,4 @@ try {
     Invoke-PhoneShell "sync; umount /tmp/esp" | Out-Null
     Remove-Item $tmp -ErrorAction SilentlyContinue
 }
-Write-Host "`nDone. In Windows, Administrator command prompt:  mountvol S: /S   then   S:\r8s-install-drivers.cmd" -ForegroundColor Green
+Write-Host "`nDone. In Windows, Administrator command prompt:  mountvol S: /S   then   S:\drv.cmd" -ForegroundColor Green
