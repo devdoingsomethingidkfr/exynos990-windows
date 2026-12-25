@@ -751,9 +751,8 @@ PcieMsiSetupAndTest (
           LastBs = Bs;
           LastEe = Ee;
         }
-        if (((Bs >> 30) & 3) == 3) {
-          break;                                                     // the boot ROM refused it
-        }
+        // No break on an error reading: the first run saw BHI_STATUS FFFFFFFF 1 ms in and
+        // stopped there; that may be a transient read while the chip is busy. Watch all 3 s.
         if ((St != 0) && (((Bs >> 30) & 3) == 2)) {
           break;                                                     // loaded, and the MSI came
         }
@@ -762,6 +761,11 @@ PcieMsiSetupAndTest (
     }
   }
   St = R32 (PCIE_DBI + DBI_MSI_INTR0_STAT);
+  if ((Bhi != 0) && (Bhi + 0x40 <= BarSize)) {
+    Log (L"  BHI at the end: status %08x execenv %08x errcode %08x errdbg %08x %08x %08x\n",
+         R32 (PCIE_MEM + Bhi + BHI_STATUS), R32 (PCIE_MEM + Bhi + BHI_EXECENV), R32 (PCIE_MEM + Bhi + BHI_ERRCODE),
+         R32 (PCIE_MEM + Bhi + 0x34), R32 (PCIE_MEM + Bhi + 0x38), R32 (PCIE_MEM + Bhi + 0x3C));
+  }
   Pulse = R32 (PCIE_ELBI + ELBI_IRQ_PULSE);
   Log (L"  MSI test: INTR0 status %08x after %u ms, ELBI pulse %08x (bit 29 = MSI) -> %a\n", St, i, Pulse,
        (St != 0) ? "the chip CAN interrupt" : "no MSI seen");
