@@ -31,7 +31,7 @@ try {
         Invoke-Adb pull "/tmp/esp/$f" (Join-Path $dest $f) | Out-Null
     }
     # Crash dumps copied there by S:\dump.cmd (binary: listed, not printed).
-    $dumps = Invoke-PhoneShell "ls /tmp/esp/r8s-dumps 2>/dev/null"
+    $dumps = Invoke-PhoneShell "ls /tmp/esp/r8s-dumps 2>/dev/null; true"
     foreach ($d in ($dumps -split "`n" | ? { $_ -match '\.dmp$' })) {
         New-Item -ItemType Directory -Force -Path (Join-Path $dest "dumps") | Out-Null
         Invoke-Adb pull "/tmp/esp/r8s-dumps/$($d.Trim())" (Join-Path $dest "dumps\$($d.Trim())") | Out-Null
