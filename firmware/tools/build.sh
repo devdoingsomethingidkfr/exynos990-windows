@@ -40,8 +40,11 @@ fi
 echo "==> Checking out $MU_REF"
 git -C "$MU" fetch --all --tags --quiet
 git -C "$MU" checkout --quiet "$MU_REF"
-# --force: a WSL/Windows clone can show line-ending "changes" in nested submodules (gost-engine)
-git -C "$MU" submodule update --init --recursive --force
+# A clone made with core.autocrlf=true (common on WSL/Windows) leaves CRLF files that look
+# modified (gost-engine), and the update refuses. Reset every submodule to what it has
+# committed, then check out (not rebase) the recorded commits.
+git -C "$MU" submodule foreach --recursive --quiet 'git reset -q --hard; git clean -qfd' || true
+git -C "$MU" submodule update --init --recursive --force --checkout
 
 echo "==> Resetting Samsung platforms, configs and ACPI to upstream before applying the overlay"
 git -C "$MU" checkout -- Platforms/Samsung Resources/Configs
