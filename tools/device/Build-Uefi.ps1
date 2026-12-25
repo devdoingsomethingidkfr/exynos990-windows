@@ -60,6 +60,15 @@ git reset -q --hard origin/$Branch
 git log -1 --format='    %h %s'
 DEPS=
 [ -f `$HOME/.r8s-uefi-deps-done ] && DEPS=--no-deps
+# Mu fetches tools (mu_nasm, ...) with NuGet under mono; mono has its own certificate store,
+# empty on a fresh Ubuntu, so every download fails. Fill it once.
+if [ ! -f `$HOME/.r8s-mono-certs ]; then
+  echo '==> Certificates for mono (NuGet downloads)'
+  sudo apt-get install -y -qq ca-certificates-mono mono-complete >/dev/null || true
+  sudo cert-sync /etc/ssl/certs/ca-certificates.crt >/dev/null 2>&1 || cert-sync --user /etc/ssl/certs/ca-certificates.crt >/dev/null 2>&1 || true
+  touch `$HOME/.r8s-mono-certs
+fi
+export PATH=`$HOME/.local/bin:`$PATH
 chmod +x firmware/tools/build.sh
 ./firmware/tools/build.sh -d $Device -t $Target -w `$HOME/r8s-work `$DEPS
 touch `$HOME/.r8s-uefi-deps-done
