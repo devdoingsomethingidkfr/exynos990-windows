@@ -101,6 +101,7 @@
 // ---------------------------------------------------------------- log
 
 STATIC EFI_FILE_PROTOCOL  *mRoot;
+STATIC BOOLEAN            mBootMode;     // "wifi boot": every boot, before Windows
 STATIC EFI_FILE_PROTOCOL  *mLog;
 
 STATIC
@@ -656,6 +657,54 @@ S2mpuGrant (
 }
 
 //
+// For Windows: Qualcomm's driver takes its DMA buffers from anywhere in RAM, so every RAM
+// range Windows may use (conventional, boot services, loader) is granted to the PCIe block.
+// The grants live in the hypervisor and outlast ExitBootServices. Like a laptop without an
+// IOMMU: the Wi-Fi chip can reach that RAM.
+//
+STATIC
+VOID
+S2mpuGrantRam (
+  VOID
+  )
+{
+  EFI_MEMORY_DESCRIPTOR  *Map = NULL, *D;
+  UINTN                  Size = 0, Key, DescSize, n;
+  UINT32                 DescVer, Ranges = 0, Refused = 0;
+  UINT64                 Bytes = 0, First = 0, F;
+  EFI_STATUS             Status;
+
+  Status = gBS->GetMemoryMap (&Size, Map, &Key, &DescSize, &DescVer);
+  if (Status != EFI_BUFFER_TOO_SMALL) {
+    Log (L"  S2MPU: no memory map (%r)\n", Status);
+    return;
+  }
+  Size += 8 * DescSize;
+  Map   = AllocatePool (Size);
+  if ((Map == NULL) || EFI_ERROR (gBS->GetMemoryMap (&Size, Map, &Key, &DescSize, &DescVer))) {
+    Log (L"  S2MPU: no memory map\n");
+    return;
+  }
+  for (n = 0; n < Size / DescSize; n++) {
+    D = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + n * DescSize);
+    if ((D->Type != EfiConventionalMemory) && (D->Type != EfiBootServicesCode) && (D->Type != EfiBootServicesData) &&
+        (D->Type != EfiLoaderCode) && (D->Type != EfiLoaderData))
+    {
+      continue;
+    }
+    Refused += S2mpuGrant (D->PhysicalStart, EFI_PAGES_TO_SIZE (D->NumberOfPages), &F);
+    if ((F != 0) && (First == 0)) {
+      First = F;
+    }
+    Bytes += EFI_PAGES_TO_SIZE (D->NumberOfPages);
+    Ranges++;
+  }
+  FreePool (Map);
+  Log (L"  S2MPU: RAM granted to the PCIe block: %u ranges, %lu MB, %u granules refused (first answer %lx)\n",
+       Ranges, RShiftU64 (Bytes, 20), Refused, First);
+}
+
+//
 // One SBL handoff after a fresh chip reset. Returns PCIE_MSI_INTR0_STATUS (0 = no MSI).
 //
 STATIC
@@ -845,7 +894,11 @@ PcieMsiSetupAndTest (
   //
   Log (L"  root port: cmd %08x BAR0 %08x BAR1 %08x; endpoint cmd %08x\n", R32 (PCIE_DBI + 0x04),
        R32 (PCIE_DBI + 0x10), R32 (PCIE_DBI + 0x14), R32 (PCIE_CFG + 0x04));
-  if ((Bhi != 0) && (Bhi + 0x40 <= BarSize)) {
+  if (mBootMode) {
+    // Every boot: no test loads (Qualcomm's driver loads the firmware itself); just make the
+    // RAM reachable for the chip.
+    S2mpuGrantRam ();
+  } else if ((Bhi != 0) && (Bhi + 0x40 <= BarSize)) {
     // All three always: the chip also raises vector 0 to report a failed load, so an MSI
     // alone doesn't mean success (first run stopped after A because of that).
     St  = BhiTry (Bhi, L"\\EFI\\r8s\\amss.bin", 0xFFFFFFFF, FALSE, "A (phone amss.bin, no S2MPU grant)");
@@ -1110,7 +1163,8 @@ R8sProbeMain (
   UINT32      i;
 
   OpenFiles (ImageHandle, Mode, sizeof (Mode));
-  Wifi = (AsciiStrnCmp (Mode, "wifi", 4) == 0);   // "wifi" (once) or "wifi boot" (every boot)
+  Wifi      = (AsciiStrnCmp (Mode, "wifi", 4) == 0);   // "wifi" (once) or "wifi boot" (every boot)
+  mBootMode = (AsciiStrStr (Mode, "boot") != NULL);
   Log (L"=== r8s-woa Wi-Fi probe, mode '%a' ===\n", Mode[0] ? Mode : "acpm");
 
   if (!MapIo (APM_SRAM & ~0xFFFULL, 0x39000, L"APM SRAM") || !MapIo (APM_MAILBOX, 0x1000, L"APM mailbox") ||

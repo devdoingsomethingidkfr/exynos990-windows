@@ -319,3 +319,10 @@ through HVC 0xC6000101 (x1 = 1 << 16 | 24, x2 = address, x3 = 0x10000, x4 = 3 = 
 write), the call Samsung's own Wi-Fi drivers make (z3s brcmfmac s2mpu.c). R8sProbe now tries
 the SBL handoff without and with the grant. For Windows, the RAM Qualcomm's driver uses for
 DMA will need the same grants.
+
+Result (2026-12-25): with the S2MPU grant the boot ROM took the SBL from both the phone's
+amss20.bin and Qualcomm's wlanfw20.mbn: BHI status 9A5A1234 (bits 31:30 = 2, success),
+execenv 1 (SBL), MHISTATUS 0x101 (READY). Without it: EF128100, and the endpoint's PCI
+status shows Received Target Abort. In "wifi boot" mode R8sProbe now grants all RAM Windows
+may use (conventional, boot services, loader) and skips the test loads; Qualcomm's driver
+(D:\woa\wifi-driver, copied by Push-Drivers, installed with S:\wifi.cmd) loads the firmware.

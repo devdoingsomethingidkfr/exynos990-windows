@@ -38,6 +38,12 @@ try {
     Invoke-PhoneShell "[ -d /tmp/esp/r8s/drivers ] || mv /tmp/esp/r8s/$(Split-Path $Drivers -Leaf) /tmp/esp/r8s/drivers; true" | Out-Null
     Invoke-Adb push $tmp /tmp/esp/r8s-install-drivers.cmd | Out-Null
     Invoke-Adb push $tmp /tmp/esp/drv.cmd | Out-Null                        # short name: S:\drv.cmd
+    $wifi = Join-Path $script:DefaultDataDir "wifi-driver"      # Qualcomm's Wi-Fi driver, installed by S:\wifi.cmd
+    if (Test-Path (Join-Path $wifi "qcwlan6800sc8180.inf")) {
+        Invoke-PhoneShell "mkdir -p /tmp/esp/r8s/wifi" | Out-Null
+        foreach ($f in Get-ChildItem $wifi -File) { Invoke-Adb push $f.FullName "/tmp/esp/r8s/wifi/$($f.Name)" | Out-Null }
+        Write-Host "Qualcomm Wi-Fi driver copied (install it in Windows with S:\wifi.cmd)"
+    }
     foreach ($c in Get-ChildItem "$PSScriptRoot\esp\*.cmd" -ErrorAction SilentlyContinue) {
         Invoke-Adb push $c.FullName "/tmp/esp/$($c.Name)" | Out-Null      # kdon.cmd / kdoff.cmd (KDNET on/off)
     }
