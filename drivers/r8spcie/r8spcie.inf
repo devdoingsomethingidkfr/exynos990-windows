@@ -1,7 +1,7 @@
 ;
 ; r8spcie.inf - diagnostic parent for the Exynos 990 PCIe Wi-Fi endpoint.
-; It verifies the UEFI-prepared CFG0 aperture and enumerates a non-PCI test PDO.
-; It deliberately does not match the Qualcomm WLAN driver yet.
+; With the link up (R8sProbe "wifi boot"), it reports the QCA6390 as a PCI device
+; (PCI\VEN_17CB&DEV_1101...) with BAR0 and config-space access. No interrupts yet.
 ;
 
 [Version]
@@ -10,7 +10,7 @@ Class       = System
 ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider    = %ProviderName%
 CatalogFile = r8spcie.cat
-DriverVer   = 12/04/2026,0.1.0.0
+DriverVer   = 12/25/2026,0.2.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -53,6 +53,6 @@ KmdfLibraryVersion = $KMDFVERSION$
 [Strings]
 ProviderName = "r8s-woa"
 DiskName     = "r8s-woa PCIe diagnostic driver"
-DeviceDesc   = "Exynos PCIe Wi-Fi probe bus"
+DeviceDesc   = "Exynos PCIe bus (Wi-Fi)"
 ServiceDesc  = "r8s-woa PCIe diagnostic bus"
 

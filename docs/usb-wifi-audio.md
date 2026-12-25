@@ -260,3 +260,13 @@ Now:
 - r8spcie reads that variable first. Without it, it doesn't touch the hardware (registry
   `LinkUp` = 0). With it, it reads CFG0 and writes `EndpointId` (LinkUp = 1).
 - PCW0 is visible again (_STA 0x0F).
+
+### Step 2: the QCA6390 as a PCI device (2026-12-25)
+
+- R8sProbe sizes BAR0, places it at 0x11000000 (iATU region 0, MEM, 1:1), opens the root
+  port's memory window and turns on memory + bus mastering. It logs BAR0's first MHI
+  registers and sets `R8sPcieBar` = {address, size}.
+- r8spcie reports a child `PCI\VEN_17CB&DEV_1101&SUBSYS_<cfg 2C>&REV_<rev>` with BAR0 as
+  its memory resource and BUS_INTERFACE_STANDARD for config space (through CFG0).
+  Registry: ClassRev, Subsystem, BarAddress, BarSize, Child (NTSTATUS of creating it).
+- Not yet: interrupts, DMA, power. No driver binds the child yet.

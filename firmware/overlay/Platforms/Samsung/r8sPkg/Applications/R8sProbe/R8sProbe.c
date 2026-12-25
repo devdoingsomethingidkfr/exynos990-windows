@@ -578,6 +578,82 @@ PcieTrain (
   return FALSE;
 }
 
+//
+// Step 2 of Wi-Fi: give the QCA6390 its memory (BAR0) the way a PCI bus would, so Windows
+// can hand it to a driver. BAR0 is sized (write all-ones, read back), placed at PCIE_MEM
+// (start of the PCIe window, clear of the CFG0 and ECAM-test windows), and reached through
+// iATU region 0 (MEM, identity). The root port forwards that range; the endpoint gets
+// memory + bus mastering. Windows gets {address, size} in R8sPcieBar.
+//
+#define PCIE_MEM       0x11000000
+#define PCIE_MEM_MAX   0x00D00000      // up to 0x11D00000 (the ECAM test window)
+
+STATIC
+VOID
+PcieAssignBar0 (
+  VOID
+  )
+{
+  UINT32      Lo, Hi, Size, Bar[2];
+  UINT64      Var[2];
+  EFI_STATUS  St;
+
+  if (R32 (PCIE_CFG) != 0x110117CB) {
+    return;
+  }
+
+  Lo = R32 (PCIE_CFG + 0x10);
+  W32 (PCIE_CFG + 0x04, R32 (PCIE_CFG + 0x04) & ~0x7U);             // decoding off while sizing
+  W32 (PCIE_CFG + 0x10, 0xFFFFFFFF);
+  Bar[0] = R32 (PCIE_CFG + 0x10);
+  Hi = 0;
+  if ((Lo & 0x6) == 0x4) {                                           // 64-bit BAR
+    W32 (PCIE_CFG + 0x14, 0xFFFFFFFF);
+    Bar[1] = R32 (PCIE_CFG + 0x14);
+    Hi = Bar[1];
+  }
+  Size = ~(Bar[0] & ~0xFU) + 1;
+  Log (L"  BAR0: was %08x, sizing reads %08x %08x -> %a %u KB\n", Lo, Bar[0], Hi,
+       ((Lo & 0x6) == 0x4) ? "64-bit" : "32-bit", Size / 1024);
+  if ((Size == 0) || (Size > PCIE_MEM_MAX) || (Hi != 0xFFFFFFFF && (Lo & 0x6) == 0x4)) {
+    Log (L"  BAR0 size doesn't fit the window: not assigned\n");
+    W32 (PCIE_CFG + 0x10, Lo);
+    return;
+  }
+
+  W32 (PCIE_CFG + 0x10, PCIE_MEM | (Lo & 0xF));
+  if ((Lo & 0x6) == 0x4) {
+    W32 (PCIE_CFG + 0x14, 0);
+  }
+
+  // iATU region 0: MEM, CPU PCIE_MEM.. -> PCI PCIE_MEM..
+  W32 (PCIE_DBI + ATU_VIEWPORT, 0);
+  W32 (PCIE_DBI + ATU_LOWER_BASE, PCIE_MEM);
+  W32 (PCIE_DBI + ATU_UPPER_BASE, 0);
+  W32 (PCIE_DBI + ATU_LIMIT, PCIE_MEM + Size - 1);
+  W32 (PCIE_DBI + ATU_LOWER_TARGET, PCIE_MEM);
+  W32 (PCIE_DBI + ATU_UPPER_TARGET, 0);
+  W32 (PCIE_DBI + ATU_CR1, 0);                                       // MEM
+  W32 (PCIE_DBI + ATU_CR2, BIT31);
+  gBS->Stall (100);
+
+  // Root port: memory window base/limit (type 1 header 0x20), memory + bus master.
+  W32 (PCIE_DBI + 0x20, ((PCIE_MEM >> 16) & 0xFFF0) | ((PCIE_MEM + Size - 1) & 0xFFF00000));
+  W32 (PCIE_DBI + 0x04, R32 (PCIE_DBI + 0x04) | 0x6);
+  // Endpoint: memory + bus master.
+  W32 (PCIE_CFG + 0x04, (R32 (PCIE_CFG + 0x04) & ~0x7U) | 0x6);
+
+  Log (L"  BAR0 at %08x; cfg 04 %08x 10 %08x; root 20 %08x\n", PCIE_MEM, R32 (PCIE_CFG + 0x04),
+       R32 (PCIE_CFG + 0x10), R32 (PCIE_DBI + 0x20));
+  Log (L"  BAR0 +0 %08x +4 %08x +8 %08x (MHI regs)\n", R32 (PCIE_MEM), R32 (PCIE_MEM + 4), R32 (PCIE_MEM + 8));
+
+  Var[0] = PCIE_MEM;
+  Var[1] = Size;
+  St = gRT->SetVariable (L"R8sPcieBar", &mR8sPcieVarGuid,
+         EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS, sizeof (Var), Var);
+  Log (L"  R8sPcieBar variable for Windows: %r\n", St);
+}
+
 STATIC
 VOID
 PcieReadEndpoint (
@@ -728,6 +804,8 @@ PcieReadEndpoint (
 
   W32 (PCIE_DBI + ATU_VIEWPORT, 2);
   W32 (PCIE_DBI + ATU_CR2, 0);                                       // region off again
+
+  PcieAssignBar0 ();
 }
 
 // ---------------------------------------------------------------- main

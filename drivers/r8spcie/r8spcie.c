@@ -1,25 +1,62 @@
 /*
- * r8spcie.sys - first-stage PCIe/ Wi-Fi bus diagnostic for the Exynos 990.
+ * r8spcie.sys - PCIe bus for the Exynos 990 Wi-Fi chip (Qualcomm QCA6390).
  *
- * UEFI's one-shot R8sProbe configures iATU region 1 for QCA6390 CFG0 and leaves
- * the endpoint powered while Windows boots. This driver owns the ACPI-described
- * aperture, confirms the endpoint ID, and reports one diagnostic child PDO.
- * The child intentionally has a private ID: it must not bind qcwlan until the
- * bus can provide a real BAR, DMA, power, and interrupt implementation.
+ * R8sProbe ("wifi boot" mode, from the UEFI Shell on every boot) powers the QCA6390,
+ * brings up the PCIe link, maps CFG0 at 0x11FFE000 (iATU region 1), assigns BAR0 in the
+ * PCIe memory window (iATU region 0) and leaves two volatile UEFI variables:
+ *   R8sPcieUp  = 0x110117CB when the chip answered on this boot
+ *   R8sPcieBar = { BAR0 address, BAR0 size }
+ *
+ * Without R8sPcieUp this driver touches nothing (reading CFG0 with the link down never
+ * completes: that froze Windows). With it, it reads the chip's ID and reports one child,
+ * named like the PCI device it is (PCI\VEN_17CB&DEV_1101&SUBSYS_...&REV_..), with BAR0 as
+ * its memory resource and BUS_INTERFACE_STANDARD for config space (through CFG0).
+ *
+ * Not yet: interrupts (Samsung routes MSI through the DWC controller to one SPI), DMA
+ * remapping, power management. Registry (device's Device Parameters): LinkUp, EndpointId,
+ * Subsystem, ClassRev, BarAddress, BarSize, Child.
  *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  */
 
 #include <ntddk.h>
 #include <wdf.h>
+#include <initguid.h>
+#include <wdmguid.h>
+#include <ntstrsafe.h>
 
 #define QCA6390_ID                 0x110117CB
 #define QCA_CFG_PHYSICAL_ADDRESS   0x11FFE000ULL
 #define QCA_CFG_LENGTH             0x2000
+#define PCI_CFG_SPACE              0x1000      /* what the window can show: 4 KB */
 
-/* Set by R8sProbe ("wifi boot" mode) only when it powered the QCA6390 and brought the
-   link up on this boot. Without it CFG0 must not be read: the read never completes. */
 static const GUID R8sPcieVarGuid = { 0x7a3c2e51, 0x9b44, 0x4d0e, { 0x8f, 0x21, 0x6c, 0x5a, 0x0b, 0x13, 0xd9, 0xe2 } };
+
+typedef struct _DEVICE_CONTEXT {
+  PUCHAR    CfgBase;
+  KSPIN_LOCK CfgLock;
+  ULONG     EndpointId;
+  ULONG     Subsystem;      /* cfg 0x2C */
+  ULONG     ClassRev;       /* cfg 0x08 */
+  ULONGLONG BarAddress;
+  ULONGLONG BarSize;
+  BOOLEAN   ChildCreated;
+} DEVICE_CONTEXT, *PDEVICE_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
+
+typedef struct _CHILD_CONTEXT {
+  WDFDEVICE Parent;
+} CHILD_CONTEXT, *PCHILD_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CHILD_CONTEXT, ChildGetContext)
+
+DRIVER_INITIALIZE DriverEntry;
+EVT_WDF_DRIVER_DEVICE_ADD EvtDriverDeviceAdd;
+EVT_WDF_DEVICE_PREPARE_HARDWARE EvtDevicePrepareHardware;
+EVT_WDF_DEVICE_RELEASE_HARDWARE EvtDeviceReleaseHardware;
+EVT_WDF_DEVICE_RESOURCES_QUERY EvtChildResourcesQuery;
+EVT_WDF_DEVICE_RESOURCE_REQUIREMENTS_QUERY EvtChildResourceRequirementsQuery;
 
 static VOID
 SetValue(_In_ WDFDEVICE Device, _In_ PCWSTR Name, _In_ ULONG Value)
@@ -46,70 +83,272 @@ LinkUpThisBoot(VOID)
          value == QCA6390_ID;
 }
 
-typedef struct _DEVICE_CONTEXT {
-  PVOID CfgBase;
-} DEVICE_CONTEXT, *PDEVICE_CONTEXT;
+static BOOLEAN
+GetBar(_Out_ PULONGLONG Address, _Out_ PULONGLONG Size)
+{
+  UNICODE_STRING name;
+  ULONGLONG value[2] = { 0, 0 };
+  ULONG length = sizeof(value);
 
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
+  *Address = 0;
+  *Size = 0;
+  RtlInitUnicodeString(&name, L"R8sPcieBar");
+  if (!NT_SUCCESS(ExGetFirmwareEnvironmentVariable(&name, (LPGUID)&R8sPcieVarGuid, value, &length, NULL)) ||
+      length != sizeof(value) || value[0] == 0 || value[1] == 0) {
+    return FALSE;
+  }
+  *Address = value[0];
+  *Size = value[1];
+  return TRUE;
+}
 
-DRIVER_INITIALIZE DriverEntry;
-EVT_WDF_DRIVER_DEVICE_ADD EvtDriverDeviceAdd;
-EVT_WDF_DEVICE_PREPARE_HARDWARE EvtDevicePrepareHardware;
-EVT_WDF_DEVICE_RELEASE_HARDWARE EvtDeviceReleaseHardware;
+/* ---- config space through CFG0, for the child's BUS_INTERFACE_STANDARD ---- */
+
+static ULONG
+CfgAccess(_In_ PDEVICE_CONTEXT Ctx, _In_ BOOLEAN Write, _Inout_updates_bytes_(Length) PUCHAR Buffer,
+          _In_ ULONG Offset, _In_ ULONG Length)
+{
+  KIRQL irql;
+  ULONG done = 0;
+
+  if (Ctx->CfgBase == NULL || Offset >= PCI_CFG_SPACE) {
+    return 0;
+  }
+  if (Length > PCI_CFG_SPACE - Offset) {
+    Length = PCI_CFG_SPACE - Offset;
+  }
+
+  KeAcquireSpinLock(&Ctx->CfgLock, &irql);
+  /* 32-bit accesses only (the DesignWare CFG window), read-modify-write for partial words. */
+  while (done < Length) {
+    ULONG at = Offset + done;
+    ULONG aligned = at & ~3U;
+    ULONG shift = (at & 3U) * 8;
+    ULONG n = 4 - (at & 3U);
+    ULONG word;
+    ULONG i;
+
+    if (n > Length - done) {
+      n = Length - done;
+    }
+    word = READ_REGISTER_ULONG((PULONG)(Ctx->CfgBase + aligned));
+    if (Write) {
+      for (i = 0; i < n; i++) {
+        word &= ~(0xFFUL << (shift + i * 8));
+        word |= (ULONG)Buffer[done + i] << (shift + i * 8);
+      }
+      WRITE_REGISTER_ULONG((PULONG)(Ctx->CfgBase + aligned), word);
+    } else {
+      for (i = 0; i < n; i++) {
+        Buffer[done + i] = (UCHAR)(word >> (shift + i * 8));
+      }
+    }
+    done += n;
+  }
+  KeReleaseSpinLock(&Ctx->CfgLock, irql);
+  return done;
+}
+
+static ULONG
+BusGetData(_In_ PVOID Context, _In_ ULONG DataType, _Out_writes_bytes_(Length) PVOID Buffer,
+           _In_ ULONG Offset, _In_ ULONG Length)
+{
+  if (DataType != PCI_WHICHSPACE_CONFIG) {
+    return 0;
+  }
+  return CfgAccess(DeviceGetContext((WDFDEVICE)Context), FALSE, (PUCHAR)Buffer, Offset, Length);
+}
+
+static ULONG
+BusSetData(_In_ PVOID Context, _In_ ULONG DataType, _In_reads_bytes_(Length) PVOID Buffer,
+           _In_ ULONG Offset, _In_ ULONG Length)
+{
+  if (DataType != PCI_WHICHSPACE_CONFIG) {
+    return 0;
+  }
+  return CfgAccess(DeviceGetContext((WDFDEVICE)Context), TRUE, (PUCHAR)Buffer, Offset, Length);
+}
+
+static BOOLEAN
+BusTranslateAddress(_In_ PVOID Context, _In_ PHYSICAL_ADDRESS BusAddress, _In_ ULONG Length,
+                    _Out_ PULONG AddressSpace, _Out_ PPHYSICAL_ADDRESS TranslatedAddress)
+{
+  UNREFERENCED_PARAMETER(Context);
+  UNREFERENCED_PARAMETER(Length);
+  *AddressSpace = 0;                    /* memory; the iATU maps BAR0 1:1 */
+  *TranslatedAddress = BusAddress;
+  return TRUE;
+}
+
+static PDMA_ADAPTER
+BusGetDmaAdapter(_In_ PVOID Context, _In_ PDEVICE_DESCRIPTION DeviceDescriptor, _Out_ PULONG NumberOfMapRegisters)
+{
+  UNREFERENCED_PARAMETER(Context);
+  UNREFERENCED_PARAMETER(DeviceDescriptor);
+  *NumberOfMapRegisters = 0;
+  return NULL;                          /* not yet: the HAL's default adapter is used */
+}
+
+static VOID
+BusInterfaceNoop(_In_ PVOID Context)
+{
+  UNREFERENCED_PARAMETER(Context);
+}
+
+/* ---- the child: the QCA6390 as a PCI device ---- */
+
+NTSTATUS
+EvtChildResourcesQuery(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resources)
+{
+  PDEVICE_CONTEXT parent = DeviceGetContext(ChildGetContext(Device)->Parent);
+  CM_PARTIAL_RESOURCE_DESCRIPTOR d;
+
+  if (parent->BarSize == 0) {
+    return STATUS_SUCCESS;
+  }
+  RtlZeroMemory(&d, sizeof(d));
+  d.Type = CmResourceTypeMemory;
+  d.ShareDisposition = CmResourceShareDeviceExclusive;
+  d.Flags = CM_RESOURCE_MEMORY_READ_WRITE;
+  d.u.Memory.Start.QuadPart = (LONGLONG)parent->BarAddress;
+  d.u.Memory.Length = (ULONG)parent->BarSize;
+  return WdfCmResourceListAppendDescriptor(Resources, &d);
+}
+
+NTSTATUS
+EvtChildResourceRequirementsQuery(_In_ WDFDEVICE Device, _In_ WDFIORESREQLIST Requirements)
+{
+  PDEVICE_CONTEXT parent = DeviceGetContext(ChildGetContext(Device)->Parent);
+  WDFIORESLIST list;
+  IO_RESOURCE_DESCRIPTOR d;
+  NTSTATUS status;
+
+  if (parent->BarSize == 0) {
+    return STATUS_SUCCESS;
+  }
+  status = WdfIoResourceListCreate(Requirements, WDF_NO_OBJECT_ATTRIBUTES, &list);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+  RtlZeroMemory(&d, sizeof(d));
+  d.Option = 0;
+  d.Type = CmResourceTypeMemory;
+  d.ShareDisposition = CmResourceShareDeviceExclusive;
+  d.Flags = CM_RESOURCE_MEMORY_READ_WRITE;
+  d.u.Memory.Length = (ULONG)parent->BarSize;
+  d.u.Memory.Alignment = (ULONG)parent->BarSize;
+  d.u.Memory.MinimumAddress.QuadPart = (LONGLONG)parent->BarAddress;
+  d.u.Memory.MaximumAddress.QuadPart = (LONGLONG)(parent->BarAddress + parent->BarSize - 1);
+  status = WdfIoResourceListAppendDescriptor(list, &d);
+  if (NT_SUCCESS(status)) {
+    status = WdfIoResourceRequirementsListAppendIoResList(Requirements, list);
+  }
+  return status;
+}
 
 static NTSTATUS
-CreateDiagnosticChild(_In_ WDFDEVICE Parent)
+AddId(_In_ PWDFDEVICE_INIT Init, _In_ int Kind, _In_ PCWSTR Format, ...)
 {
+  WCHAR buffer[128];
+  UNICODE_STRING s;
+  va_list args;
   NTSTATUS status;
-  PWDFDEVICE_INIT pdoInit;
-  WDFDEVICE child;
-  WDF_OBJECT_ATTRIBUTES attributes;
-  UNICODE_STRING deviceId;
-  UNICODE_STRING instanceId;
-  UNICODE_STRING hardwareId;
-  UNICODE_STRING description;
 
-  pdoInit = WdfPdoInitAllocate(Parent);
-  if (pdoInit == NULL) {
+  va_start(args, Format);
+  status = RtlStringCchVPrintfW(buffer, ARRAYSIZE(buffer), Format, args);
+  va_end(args);
+  if (!NT_SUCCESS(status)) {
+    return status;
+  }
+  RtlInitUnicodeString(&s, buffer);
+  switch (Kind) {
+  case 0:  return WdfPdoInitAssignDeviceID(Init, &s);
+  case 1:  return WdfPdoInitAddHardwareID(Init, &s);
+  default: return WdfPdoInitAddCompatibleID(Init, &s);
+  }
+}
+
+static NTSTATUS
+CreatePciChild(_In_ WDFDEVICE Parent)
+{
+  PDEVICE_CONTEXT ctx = DeviceGetContext(Parent);
+  PWDFDEVICE_INIT init;
+  WDF_PDO_EVENT_CALLBACKS pdoCallbacks;
+  WDF_OBJECT_ATTRIBUTES attributes;
+  WDF_QUERY_INTERFACE_CONFIG qiConfig;
+  BUS_INTERFACE_STANDARD bus;
+  WDFDEVICE child;
+  UNICODE_STRING instance, description;
+  ULONG ven = ctx->EndpointId & 0xFFFF, dev = ctx->EndpointId >> 16;
+  ULONG rev = ctx->ClassRev & 0xFF, cls = ctx->ClassRev >> 8;
+  NTSTATUS status;
+
+  init = WdfPdoInitAllocate(Parent);
+  if (init == NULL) {
     return STATUS_INSUFFICIENT_RESOURCES;
   }
 
-  RtlInitUnicodeString(&deviceId, L"R8S\\QCA6390_PROBE");
-  RtlInitUnicodeString(&instanceId, L"0000");
-  RtlInitUnicodeString(&hardwareId, L"R8S\\QCA6390_PROBE");
-  RtlInitUnicodeString(&description, L"Qualcomm QCA6390 (diagnostic only)");
-
-  status = WdfPdoInitAssignDeviceID(pdoInit, &deviceId);
+  status = AddId(init, 0, L"PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X", ven, dev, ctx->Subsystem, rev);
+  if (NT_SUCCESS(status)) status = AddId(init, 1, L"PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X", ven, dev, ctx->Subsystem, rev);
+  if (NT_SUCCESS(status)) status = AddId(init, 1, L"PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X", ven, dev, ctx->Subsystem);
+  if (NT_SUCCESS(status)) status = AddId(init, 1, L"PCI\\VEN_%04X&DEV_%04X&REV_%02X", ven, dev, rev);
+  if (NT_SUCCESS(status)) status = AddId(init, 1, L"PCI\\VEN_%04X&DEV_%04X", ven, dev);
+  if (NT_SUCCESS(status)) status = AddId(init, 2, L"PCI\\VEN_%04X&CC_%06X", ven, cls);
+  if (NT_SUCCESS(status)) status = AddId(init, 2, L"PCI\\CC_%06X", cls);
   if (NT_SUCCESS(status)) {
-    status = WdfPdoInitAssignInstanceID(pdoInit, &instanceId);
+    RtlInitUnicodeString(&instance, L"0");
+    status = WdfPdoInitAssignInstanceID(init, &instance);
   }
   if (NT_SUCCESS(status)) {
-    status = WdfPdoInitAddHardwareID(pdoInit, &hardwareId);
-  }
-  if (NT_SUCCESS(status)) {
-    status = WdfPdoInitAddDeviceText(pdoInit, &description, &description, 0x0409);
+    RtlInitUnicodeString(&description, L"Qualcomm QCA6390 Wi-Fi (PCIe)");
+    status = WdfPdoInitAddDeviceText(init, &description, &description, 0x0409);
   }
   if (!NT_SUCCESS(status)) {
-    WdfDeviceInitFree(pdoInit);
+    WdfDeviceInitFree(init);
     return status;
   }
-  WdfPdoInitSetDefaultLocale(pdoInit, 0x0409);
+  WdfPdoInitSetDefaultLocale(init, 0x0409);
 
-  WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
-  status = WdfDeviceCreate(&pdoInit, &attributes, &child);
+  WDF_PDO_EVENT_CALLBACKS_INIT(&pdoCallbacks);
+  pdoCallbacks.EvtDeviceResourcesQuery = EvtChildResourcesQuery;
+  pdoCallbacks.EvtDeviceResourceRequirementsQuery = EvtChildResourceRequirementsQuery;
+  WdfPdoInitSetEventCallbacks(init, &pdoCallbacks);
+
+  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, CHILD_CONTEXT);
+  status = WdfDeviceCreate(&init, &attributes, &child);
   if (!NT_SUCCESS(status)) {
-    if (pdoInit != NULL) {
-      WdfDeviceInitFree(pdoInit);
+    if (init != NULL) {
+      WdfDeviceInitFree(init);
     }
     return status;
   }
+  ChildGetContext(child)->Parent = Parent;
 
-  status = WdfFdoAddStaticChild(Parent, child);
+  RtlZeroMemory(&bus, sizeof(bus));
+  bus.Size = sizeof(bus);
+  bus.Version = 1;
+  bus.Context = (PVOID)Parent;
+  bus.InterfaceReference = BusInterfaceNoop;
+  bus.InterfaceDereference = BusInterfaceNoop;
+  bus.TranslateBusAddress = BusTranslateAddress;
+  bus.GetDmaAdapter = BusGetDmaAdapter;
+  bus.SetBusData = BusSetData;
+  bus.GetBusData = BusGetData;
+  WDF_QUERY_INTERFACE_CONFIG_INIT(&qiConfig, (PINTERFACE)&bus, &GUID_BUS_INTERFACE_STANDARD, NULL);
+  status = WdfDeviceAddQueryInterface(child, &qiConfig);
+  if (NT_SUCCESS(status)) {
+    /* After DeviceAdd: lock/unlock makes KMDF report the new child (bus relations). */
+    WdfFdoLockStaticChildListForIteration(Parent);
+    status = WdfFdoAddStaticChild(Parent, child);
+    WdfFdoUnlockStaticChildListFromIteration(Parent);
+  }
   if (!NT_SUCCESS(status)) {
     WdfObjectDelete(child);
   }
   return status;
 }
+
+/* ---- the bus device (ACPI\RWOA0008) ---- */
 
 NTSTATUS
 EvtDevicePrepareHardware(
@@ -118,9 +357,10 @@ EvtDevicePrepareHardware(
   _In_ WDFCMRESLIST ResourcesTranslated
   )
 {
-  PDEVICE_CONTEXT context = DeviceGetContext(Device);
+  PDEVICE_CONTEXT ctx = DeviceGetContext(Device);
   ULONG count = WdfCmResourceListGetCount(ResourcesTranslated);
   ULONG index;
+  NTSTATUS status;
 
   UNREFERENCED_PARAMETER(ResourcesRaw);
 
@@ -133,7 +373,6 @@ EvtDevicePrepareHardware(
   for (index = 0; index < count; index++) {
     PCM_PARTIAL_RESOURCE_DESCRIPTOR resource =
       WdfCmResourceListGetDescriptor(ResourcesTranslated, index);
-    ULONG endpointId;
 
     if (resource == NULL || resource->Type != CmResourceTypeMemory ||
         resource->u.Memory.Start.QuadPart != QCA_CFG_PHYSICAL_ADDRESS ||
@@ -141,23 +380,37 @@ EvtDevicePrepareHardware(
       continue;
     }
 
-    context->CfgBase = MmMapIoSpace(
-      resource->u.Memory.Start,
-      QCA_CFG_LENGTH,
-      MmNonCached
-      );
-    if (context->CfgBase == NULL) {
+    ctx->CfgBase = (PUCHAR)MmMapIoSpace(resource->u.Memory.Start, QCA_CFG_LENGTH, MmNonCached);
+    if (ctx->CfgBase == NULL) {
       return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    endpointId = READ_REGISTER_ULONG((PULONG)context->CfgBase);
-    SetValue(Device, L"EndpointId", endpointId);
-    if (endpointId != QCA6390_ID) {
-      MmUnmapIoSpace(context->CfgBase, QCA_CFG_LENGTH);
-      context->CfgBase = NULL;
-      return STATUS_DEVICE_NOT_CONNECTED;
+    ctx->EndpointId = READ_REGISTER_ULONG((PULONG)ctx->CfgBase);
+    SetValue(Device, L"EndpointId", ctx->EndpointId);
+    if (ctx->EndpointId != QCA6390_ID) {
+      MmUnmapIoSpace(ctx->CfgBase, QCA_CFG_LENGTH);
+      ctx->CfgBase = NULL;
+      return STATUS_SUCCESS;            /* say so in the registry, don't fail the device */
+    }
+    ctx->ClassRev = READ_REGISTER_ULONG((PULONG)(ctx->CfgBase + 0x08));
+    ctx->Subsystem = READ_REGISTER_ULONG((PULONG)(ctx->CfgBase + 0x2C));
+    SetValue(Device, L"ClassRev", ctx->ClassRev);
+    SetValue(Device, L"Subsystem", ctx->Subsystem);
+
+    if (GetBar(&ctx->BarAddress, &ctx->BarSize)) {
+      SetValue(Device, L"BarAddress", (ULONG)ctx->BarAddress);
+      SetValue(Device, L"BarSize", (ULONG)ctx->BarSize);
+    } else {
+      SetValue(Device, L"BarAddress", 0);
     }
 
+    if (!ctx->ChildCreated) {
+      status = CreatePciChild(Device);
+      SetValue(Device, L"Child", (ULONG)status);
+      if (NT_SUCCESS(status)) {
+        ctx->ChildCreated = TRUE;
+      }
+    }
     return STATUS_SUCCESS;
   }
 
@@ -170,12 +423,12 @@ EvtDeviceReleaseHardware(
   _In_ WDFCMRESLIST ResourcesTranslated
   )
 {
-  PDEVICE_CONTEXT context = DeviceGetContext(Device);
+  PDEVICE_CONTEXT ctx = DeviceGetContext(Device);
 
   UNREFERENCED_PARAMETER(ResourcesTranslated);
-  if (context->CfgBase != NULL) {
-    MmUnmapIoSpace(context->CfgBase, QCA_CFG_LENGTH);
-    context->CfgBase = NULL;
+  if (ctx->CfgBase != NULL) {
+    MmUnmapIoSpace(ctx->CfgBase, QCA_CFG_LENGTH);
+    ctx->CfgBase = NULL;
   }
   return STATUS_SUCCESS;
 }
@@ -186,7 +439,7 @@ EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
   WDF_PNPPOWER_EVENT_CALLBACKS pnpCallbacks;
   WDF_OBJECT_ATTRIBUTES attributes;
   WDFDEVICE device;
-  PDEVICE_CONTEXT context;
+  PDEVICE_CONTEXT ctx;
   NTSTATUS status;
 
   UNREFERENCED_PARAMETER(Driver);
@@ -202,9 +455,10 @@ EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
     return status;
   }
 
-  context = DeviceGetContext(device);
-  context->CfgBase = NULL;
-  return CreateDiagnosticChild(device);
+  ctx = DeviceGetContext(device);
+  RtlZeroMemory(ctx, sizeof(*ctx));
+  KeInitializeSpinLock(&ctx->CfgLock);
+  return STATUS_SUCCESS;
 }
 
 NTSTATUS
@@ -212,12 +466,5 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
   WDF_DRIVER_CONFIG config;
   WDF_DRIVER_CONFIG_INIT(&config, EvtDriverDeviceAdd);
-  return WdfDriverCreate(
-    DriverObject,
-    RegistryPath,
-    WDF_NO_OBJECT_ATTRIBUTES,
-    &config,
-    WDF_NO_HANDLE
-    );
+  return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
 }
-
