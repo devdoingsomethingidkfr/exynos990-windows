@@ -241,7 +241,7 @@ EvtChildResourcesQuery(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resources)
   RtlZeroMemory(&d, sizeof(d));
   d.Type = CmResourceTypeInterrupt;
   d.ShareDisposition = CmResourceShareShared;
-  d.Flags = CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE;
+  d.Flags = CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE | CM_RESOURCE_INTERRUPT_ACTIVE_HIGH; /* must match PCW0 (ACPI: Level, ActiveHigh, Shared) or the arbiter refuses to share: Code 12 */
   d.u.Interrupt.Level = PCIE_GSIV;
   d.u.Interrupt.Vector = PCIE_GSIV;
   d.u.Interrupt.Affinity = (KAFFINITY)-1;
@@ -278,7 +278,7 @@ EvtChildResourceRequirementsQuery(_In_ WDFDEVICE Device, _In_ WDFIORESREQLIST Re
     RtlZeroMemory(&d, sizeof(d));
     d.Type = CmResourceTypeInterrupt;
     d.ShareDisposition = CmResourceShareShared;
-    d.Flags = CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE;
+    d.Flags = CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE | CM_RESOURCE_INTERRUPT_ACTIVE_HIGH; /* must match PCW0 (ACPI: Level, ActiveHigh, Shared) or the arbiter refuses to share: Code 12 */
     d.u.Interrupt.MinimumVector = PCIE_GSIV;
     d.u.Interrupt.MaximumVector = PCIE_GSIV;
     status = WdfIoResourceListAppendDescriptor(list, &d);
