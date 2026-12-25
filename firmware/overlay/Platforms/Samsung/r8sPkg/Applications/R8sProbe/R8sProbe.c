@@ -617,6 +617,45 @@ PcieTrain (
 #define ELBI_IRQ_MSI_RISE   BIT29
 
 //
+// The S2MPU. Samsung's hypervisor keeps a stage-2 memory protection unit in front of the
+// PCIe block (HSI1): the chip may only read or write 64 KB granules it was granted, through
+// HVC 0xC6000101 (the call Samsung's own Wi-Fi drivers use; found in Jesvi-iOS,
+// redwood_exynos_pcie.c, after z3s's brcmfmac s2mpu.c). x1 = VID 1 << 16 | S2MPU index 24
+// (HSI1), x2 = address, x3 = size, x4 = 3 (read + write). Without a grant the chip's reads
+// fail: the boot ROM's EF128100.
+//
+#define HVC_S2MPU_GRANT   0xC6000101ULL
+#define S2MPU_HSI1        ((1ULL << 16) | 24ULL)
+#define S2MPU_GRANULE     0x10000ULL
+#define S2MPU_RW          3ULL
+
+extern UINT64  R8sHvc (UINT64 Function, UINT64 A1, UINT64 A2, UINT64 A3, UINT64 A4);
+
+// Grant [Base, Base + Size) granule by granule. Returns the number refused; *First = first answer.
+STATIC
+UINT32
+S2mpuGrant (
+  IN  UINT64  Base,
+  IN  UINT64  Size,
+  OUT UINT64  *First
+  )
+{
+  UINT64  At, Ret;
+  UINT32  Refused = 0;
+
+  *First = 0;
+  for (At = Base & ~(S2MPU_GRANULE - 1); At < Base + Size; At += S2MPU_GRANULE) {
+    Ret = R8sHvc (HVC_S2MPU_GRANT, S2MPU_HSI1, At, S2MPU_GRANULE, S2MPU_RW);
+    if (Ret != 0) {
+      if (Refused++ == 0) {
+        *First = Ret;
+      }
+    }
+  }
+  return Refused;
+}
+
+//
 // One SBL handoff after a fresh chip reset. Returns PCIE_MSI_INTR0_STATUS (0 = no MSI).
 //
 STATIC
@@ -625,9 +664,12 @@ BhiTry (
   IN UINT32        Bhi,
   IN CONST CHAR16  *File,
   IN UINT64        MaxAddr,
+  IN BOOLEAN       Grant,
   IN CONST CHAR8   *Label
   )
 {
+  UINT64                First;
+  UINT32                Refused;
   EFI_FILE_PROTOCOL     *Fw = NULL;
   EFI_PHYSICAL_ADDRESS  Img = MaxAddr;
   UINTN                 Len = SBL_SIZE;
@@ -647,6 +689,10 @@ BhiTry (
   Fw->Read (Fw, &Len, (VOID *)(UINTN)Img);
   Fw->Close (Fw);
   WriteBackDataCacheRange ((VOID *)(UINTN)Img, SBL_SIZE);
+  if (Grant) {
+    Refused = S2mpuGrant (Img, SBL_SIZE, &First);
+    Log (L"  S2MPU grant %08x +%x: %u granules refused (first answer %lx)\n", (UINT32)Img, SBL_SIZE, Refused, First);
+  }
 
   // Fresh chip: wake, global reset, MHI reset, BHI interrupt vector 0.
   W32 (PCIE_MEM + 0x3004, 1);
@@ -802,9 +848,9 @@ PcieMsiSetupAndTest (
   if ((Bhi != 0) && (Bhi + 0x40 <= BarSize)) {
     // All three always: the chip also raises vector 0 to report a failed load, so an MSI
     // alone doesn't mean success (first run stopped after A because of that).
-    St  = BhiTry (Bhi, L"\\EFI\\r8s\\amss.bin", 0xFFFFFFFF, "A (phone amss.bin)");
-    St |= BhiTry (Bhi, L"\\EFI\\r8s\\wlanfw.bin", 0xFFFFFFFF, "B (Windows wlanfw.bin)");
-    St |= BhiTry (Bhi, L"\\EFI\\r8s\\amss.bin", 0x9FFFFFFF, "C (amss.bin, low buffer)");
+    St  = BhiTry (Bhi, L"\\EFI\\r8s\\amss.bin", 0xFFFFFFFF, FALSE, "A (phone amss.bin, no S2MPU grant)");
+    St |= BhiTry (Bhi, L"\\EFI\\r8s\\amss.bin", 0xFFFFFFFF, TRUE, "B (phone amss.bin, S2MPU granted)");
+    St |= BhiTry (Bhi, L"\\EFI\\r8s\\wlanfw.bin", 0xFFFFFFFF, TRUE, "C (Windows wlanfw.bin, S2MPU granted)");
   }
   St = R32 (PCIE_DBI + DBI_MSI_INTR0_STAT);
   if ((Bhi != 0) && (Bhi + 0x40 <= BarSize)) {

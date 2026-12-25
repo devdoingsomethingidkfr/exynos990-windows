@@ -15,9 +15,13 @@
 [Sources]
   R8sProbe.c
 
+[Sources.AARCH64]
+  AArch64/R8sHvc.S
+
 [Packages]
   MdePkg/MdePkg.dec
   MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
 
 [LibraryClasses]
   UefiApplicationEntryPoint

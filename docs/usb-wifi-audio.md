@@ -308,3 +308,14 @@ its BUS_INTERFACE_STANDARD GetDmaAdapter hands on to the parent's PDO (the HAL a
 1:1 addresses, not cache-coherent). The bus ISR clears the controller and returns FALSE
 so the child's ISR runs too. ChildIrq = 0 (DWORD, bus device's Device Parameters) turns
 the sharing off.
+
+### The S2MPU: why the chip couldn't read its firmware (2026-12-25)
+
+The boot ROM refused the SBL (BHI status FFFFFFFF, errcode EF128100, errdbg = our address
+and size) while MSIs (writes the DWC controller catches itself) did arrive. Jesvi-iOS
+(redwood_exynos_pcie.c) shows why: Samsung's hypervisor, still at EL2 with uh erased, keeps
+an S2MPU in front of the PCIe block (HSI1). The chip may only reach 64 KB granules granted
+through HVC 0xC6000101 (x1 = 1 << 16 | 24, x2 = address, x3 = 0x10000, x4 = 3 = read +
+write), the call Samsung's own Wi-Fi drivers make (z3s brcmfmac s2mpu.c). R8sProbe now tries
+the SBL handoff without and with the grant. For Windows, the RAM Qualcomm's driver uses for
+DMA will need the same grants.
