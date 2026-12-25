@@ -489,7 +489,25 @@ EvtDevicePrepareHardware(
   ULONG index;
   NTSTATUS status;
 
-  UNREFERENCED_PARAMETER(ResourcesRaw);
+  /*
+   * The PCIe interrupt (GSIV 346) goes to the Wi-Fi child alone now: sharing it between PCW0
+   * (ACPI) and the child gave Qualcomm's driver Code 12. Only an older UEFI still lists it in
+   * PCW0's _CRS; then this driver takes it as before.
+   */
+  for (index = 0; index < count; index++) {
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR r = WdfCmResourceListGetDescriptor(ResourcesTranslated, index);
+
+    if (r != NULL && r->Type == CmResourceTypeInterrupt && ctx->Interrupt == NULL) {
+      WDF_INTERRUPT_CONFIG ic;
+
+      WDF_INTERRUPT_CONFIG_INIT(&ic, EvtIsr, NULL);
+      ic.InterruptRaw = WdfCmResourceListGetDescriptor(ResourcesRaw, index);
+      ic.InterruptTranslated = r;
+      if (!NT_SUCCESS(WdfInterruptCreate(Device, &ic, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupt))) {
+        ctx->Interrupt = NULL;
+      }
+    }
+  }
 
   if (!LinkUpThisBoot()) {
     SetValue(Device, L"LinkUp", 0);     /* nothing brought the link up: don't touch it */
@@ -569,6 +587,7 @@ EvtDeviceReleaseHardware(
   PDEVICE_CONTEXT ctx = DeviceGetContext(Device);
 
   UNREFERENCED_PARAMETER(ResourcesTranslated);
+  ctx->Interrupt = NULL;                /* deleted by the framework after this */
   if (ctx->Timer != NULL) {
     WdfTimerStop(ctx->Timer, TRUE);
   }
@@ -633,15 +652,9 @@ EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
   }
 
   {
-    WDF_INTERRUPT_CONFIG ic;
     WDF_TIMER_CONFIG tc;
     WDF_OBJECT_ATTRIBUTES ta;
 
-    WDF_INTERRUPT_CONFIG_INIT(&ic, EvtIsr, NULL);
-    status = WdfInterruptCreate(device, &ic, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupt);
-    if (!NT_SUCCESS(status)) {
-      ctx->Interrupt = NULL;            /* an older UEFI without the interrupt in _CRS */
-    }
     WDF_TIMER_CONFIG_INIT(&tc, EvtReportTimer);
     WDF_OBJECT_ATTRIBUTES_INIT(&ta);
     ta.ParentObject = device;
