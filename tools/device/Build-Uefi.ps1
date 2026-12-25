@@ -69,6 +69,35 @@ if [ ! -f `$HOME/.r8s-mono-certs ]; then
   touch `$HOME/.r8s-mono-certs
 fi
 export PATH=`$HOME/.local/bin:`$PATH
+# If NuGet still can't fetch mu_nasm (seen on Ubuntu 26.04), install the package by hand: a
+# .nupkg is a zip; stuart only checks <name>_extdep/extdep_state.yaml for the version.
+fetch_extdep() {
+  python3 - "`$HOME/r8s-work/Mu-Silicium" <<'PY'
+import glob, io, os, sys, urllib.request, zipfile, yaml
+root = sys.argv[1]
+for y in glob.glob(os.path.join(root, '**', '*ext_dep*.yaml'), recursive=True):
+    try:
+        d = yaml.safe_load(open(y)) or {}
+    except Exception:
+        continue
+    if d.get('type') != 'nuget' or 'nasm' not in str(d.get('name', '')).lower():
+        continue
+    dest = os.path.join(os.path.dirname(y), d['name'] + '_extdep')
+    state = os.path.join(dest, 'extdep_state.yaml')
+    if os.path.exists(state) and yaml.safe_load(open(state) or '{}') == {'version': d['version']}:
+        continue
+    url = 'https://www.nuget.org/api/v2/package/%s/%s' % (d['name'], d['version'])
+    print('==> Fetching %s %s by hand' % (d['name'], d['version']))
+    data = urllib.request.urlopen(url, timeout=120).read()
+    os.makedirs(dest, exist_ok=True)
+    zipfile.ZipFile(io.BytesIO(data)).extractall(dest)
+    for r, _, fs in os.walk(dest):
+        for f in fs:
+            os.chmod(os.path.join(r, f), 0o755)
+    yaml.safe_dump({'version': d['version']}, open(state, 'w'))
+PY
+}
+[ -d `$HOME/r8s-work/Mu-Silicium ] && fetch_extdep || true
 chmod +x firmware/tools/build.sh
 ./firmware/tools/build.sh -d $Device -t $Target -w `$HOME/r8s-work `$DEPS
 touch `$HOME/.r8s-uefi-deps-done
