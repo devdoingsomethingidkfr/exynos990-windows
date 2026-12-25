@@ -3,22 +3,23 @@
   Dual boot: put new drivers and a new UEFI on the phone, no reinstall. Phone in TWRP.
 
 .DESCRIPTION
-  - UEFI: copies <work folder>\Mu-<device>-RELEASE\Mu-<device>.img (or with -Cores the
-    CPU-fix image Mu-<device>-cores.img) to dualboot\Mu.img, to
+  - UEFI: copies <work folder>\Mu-<device>-RELEASE\Mu-<device>.img (6 cores; with -EightCores
+    the experimental Mu-<device>-8cores.img) to dualboot\Mu.img, to
     Android's copy (/sdcard/r8s-dualboot/Mu.img, for to-windows.sh), and into the boot
     partition when Windows is the one that starts next.
   - Drivers: Push-Drivers.ps1 (<work folder>\drivers to the esp, with an installer).
   Then in Windows, as Administrator:  mountvol S: /S   and   S:\r8s-install-drivers.cmd
 #>
-param([switch]$NoDrivers, [switch]$NoUefi, [switch]$Cores, [switch]$Reboot)
-# -Cores: use Mu-<device>-cores.img (the CPU fix: 6 cores) instead of the plain image (1 core).
+param([switch]$NoDrivers, [switch]$NoUefi, [switch]$EightCores, [switch]$Reboot)
+# -EightCores: the experimental 8-core UEFI (Mu-<device>-8cores.img) instead of the normal
+# 6-core one. Windows still bluescreens (0x3E) with it for now.
 . "$PSScriptRoot\Common.ps1"
 
 $null = Assert-R8sInRecovery
 $dual = Join-Path $script:DefaultDataDir "dualboot"
 
 if (-not $NoUefi) {
-    $name = if ($Cores) { "Mu-$($script:Device)-cores.img" } else { "Mu-$($script:Device).img" }
+    $name = if ($EightCores) { "Mu-$($script:Device)-8cores.img" } else { "Mu-$($script:Device).img" }
     $mu = "$script:DefaultDataDir\Mu-$($script:Device)-RELEASE\$name"
     if (-not (Test-Path $mu)) { throw "No $mu." }
     Write-Host "UEFI: $mu ($((Get-Item $mu).LastWriteTime))"

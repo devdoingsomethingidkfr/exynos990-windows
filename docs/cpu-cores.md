@@ -55,10 +55,7 @@ Samsung's firmware above it, so the M5 cores stay unused: Windows gets 6 cores.
 
 ## Two UEFI images (since 2026-12-25)
 
-Each UEFI build now gives two images:
-
-- `Mu-<device>.img`: no CPU fix. R8sParkDxe does nothing (r8s-cores.cfg is ignored), so
-  Windows runs on 1 core.
-- `Mu-<device>-cores.img`: with the CPU fix (6 cores on r8s; Set-Cores.ps1 works).
-
-`Update-Phone.ps1` flashes the plain one; `Update-Phone.ps1 -Cores` the CPU-fix one.
+- `Mu-<device>.img`: the normal one, 6 cores. `Update-Phone.ps1` flashes it.
+- `Mu-<device>-8cores.img`: the 8-core experiment (all 8 cores handed to Windows).
+  `Update-Phone.ps1 -EightCores`. Windows still stops with 0x3E on it: the M5 cores'
+  ID registers differ. Making it boot needs Windows' processor feature check patched.
