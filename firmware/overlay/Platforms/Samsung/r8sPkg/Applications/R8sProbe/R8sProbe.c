@@ -616,6 +616,80 @@ PcieTrain (
 #define ELBI_IRQ_EN_PULSE   0x00C
 #define ELBI_IRQ_MSI_RISE   BIT29
 
+//
+// One SBL handoff after a fresh chip reset. Returns PCIE_MSI_INTR0_STATUS (0 = no MSI).
+//
+STATIC
+UINT32
+BhiTry (
+  IN UINT32        Bhi,
+  IN CONST CHAR16  *File,
+  IN UINT64        MaxAddr,
+  IN CONST CHAR8   *Label
+  )
+{
+  EFI_FILE_PROTOCOL     *Fw = NULL;
+  EFI_PHYSICAL_ADDRESS  Img = MaxAddr;
+  UINTN                 Len = SBL_SIZE;
+  UINT32                i, Bs = 0, LastBs = 0xFFFFFFFF, LastEe = 0xFFFFFFFF, Ee, St = 0;
+
+  Log (L"  --- try %a ---\n", Label);
+  if ((mRoot == NULL) || EFI_ERROR (mRoot->Open (mRoot, &Fw, (CHAR16 *)File, EFI_FILE_MODE_READ, 0))) {
+    Log (L"  no %s on the ESP (Probe-Wifi copies it)\n", File);
+    return 0;
+  }
+  if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, EFI_SIZE_TO_PAGES (SBL_SIZE), &Img))) {
+    Log (L"  no buffer below %lx\n", MaxAddr);
+    Fw->Close (Fw);
+    return 0;
+  }
+  ZeroMem ((VOID *)(UINTN)Img, SBL_SIZE);
+  Fw->Read (Fw, &Len, (VOID *)(UINTN)Img);
+  Fw->Close (Fw);
+  WriteBackDataCacheRange ((VOID *)(UINTN)Img, SBL_SIZE);
+
+  // Fresh chip: wake, global reset, MHI reset, BHI interrupt vector 0.
+  W32 (PCIE_MEM + 0x3004, 1);
+  W32 (PCIE_MEM + 0x3008, R32 (PCIE_MEM + 0x3008) | BIT0);
+  gBS->Stall (10000);
+  W32 (PCIE_MEM + 0x3008, R32 (PCIE_MEM + 0x3008) & ~BIT0);
+  gBS->Stall (50000);
+  W32 (PCIE_MEM + 0x3004, 1);
+  W32 (PCIE_MEM + 0x38, R32 (PCIE_MEM + 0x38) | BIT1);
+  for (i = 0; (i < 100) && (R32 (PCIE_MEM + 0x38) & BIT1); i++) {
+    gBS->Stall (1000);
+  }
+  W32 (PCIE_MEM + Bhi + BHI_INTVEC, 0);
+  Log (L"  %u bytes at %08x (starts %08x); reset done in %u ms, execenv %08x, cmd %08x\n", (UINT32)Len, (UINT32)Img,
+       *(UINT32 *)(UINTN)Img, i, R32 (PCIE_MEM + Bhi + BHI_EXECENV), R32 (PCIE_CFG + 0x04));
+
+  W32 (PCIE_DBI + DBI_MSI_INTR0_STAT, 0xFFFFFFFF);
+  W32 (PCIE_MEM + Bhi + BHI_STATUS, 0);
+  W32 (PCIE_MEM + Bhi + BHI_IMGADDR_HIGH, (UINT32)RShiftU64 (Img, 32));
+  W32 (PCIE_MEM + Bhi + BHI_IMGADDR_LOW, (UINT32)Img);
+  W32 (PCIE_MEM + Bhi + BHI_IMGSIZE, (UINT32)Len);
+  W32 (PCIE_MEM + Bhi + BHI_IMGTXDB, 0x1A5A1234);
+  for (i = 0; i < 1500; i++) {
+    Bs = R32 (PCIE_MEM + Bhi + BHI_STATUS);
+    Ee = R32 (PCIE_MEM + Bhi + BHI_EXECENV);
+    St = R32 (PCIE_DBI + DBI_MSI_INTR0_STAT);
+    if ((Bs != LastBs) || (Ee != LastEe)) {
+      Log (L"    %4u ms: BHI status %08x execenv %08x errcode %08x MSI %08x\n", i, Bs, Ee,
+           R32 (PCIE_MEM + Bhi + BHI_ERRCODE), St);
+      LastBs = Bs;
+      LastEe = Ee;
+    }
+    if (St != 0) {
+      break;
+    }
+    gBS->Stall (1000);
+  }
+  Log (L"  result %a: status %08x execenv %08x errcode %08x errdbg %08x %08x %08x MSI %08x\n", Label,
+       R32 (PCIE_MEM + Bhi + BHI_STATUS), R32 (PCIE_MEM + Bhi + BHI_EXECENV), R32 (PCIE_MEM + Bhi + BHI_ERRCODE),
+       R32 (PCIE_MEM + Bhi + 0x34), R32 (PCIE_MEM + Bhi + 0x38), R32 (PCIE_MEM + Bhi + 0x3C), St);
+  return St;
+}
+
 STATIC
 VOID
 PcieMsiSetupAndTest (
@@ -712,52 +786,23 @@ PcieMsiSetupAndTest (
 
   //
   // In the boot ROM the chip sends nothing until it is given its first stage (SBL): Linux
-  // mhi_fw_load_bhi. The first 512 KB of the phone's own amss.bin (\EFI\r8s\amss.bin on
-  // the ESP, Probe-Wifi copies it) go into a buffer below 4 GB, cleaned to RAM (the chip
-  // isn't cache-coherent here); BHI gets its address and size and a session id. The chip
-  // reads it by DMA, starts it, and reports the new stage with an MSI on BHI_INTVEC.
+  // mhi_fw_load_bhi. The second run showed the boot ROM refusing it for good (BHI status
+  // FFFFFFFF, errcode EF128100, errdbg = our address and size). To tell "can't read our
+  // RAM" from "doesn't like the image", three tries, each after a fresh chip reset:
+  //   A  the phone's own amss.bin, buffer anywhere below 4 GB (as before)
+  //   B  the Windows driver's wlanfw.bin (Qualcomm's laptop build), same kind of buffer
+  //   C  the phone's amss.bin again, buffer below 0xA0000000 (another part of RAM)
+  // Same error code for all three = the chip can't read host memory (DMA path).
   //
+  Log (L"  root port: cmd %08x BAR0 %08x BAR1 %08x; endpoint cmd %08x\n", R32 (PCIE_DBI + 0x04),
+       R32 (PCIE_DBI + 0x10), R32 (PCIE_DBI + 0x14), R32 (PCIE_CFG + 0x04));
   if ((Bhi != 0) && (Bhi + 0x40 <= BarSize)) {
-    EFI_FILE_PROTOCOL     *Fw = NULL;
-    EFI_PHYSICAL_ADDRESS  Img = 0xFFFFFFFF;
-    UINTN                 Len = SBL_SIZE;
-    UINT32                Bs = 0, LastBs = 0xFFFFFFFF, LastEe = 0xFFFFFFFF, Ee;
-
-    if ((mRoot == NULL) || EFI_ERROR (mRoot->Open (mRoot, &Fw, L"\\EFI\\r8s\\amss.bin", EFI_FILE_MODE_READ, 0))) {
-      Log (L"  SBL: no \\EFI\\r8s\\amss.bin on the ESP (Probe-Wifi copies it from <work folder>\\wifi-fw)\n");
-    } else if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, EFI_SIZE_TO_PAGES (SBL_SIZE), &Img))) {
-      Log (L"  SBL: no buffer\n");
-      Fw->Close (Fw);
-    } else {
-      ZeroMem ((VOID *)(UINTN)Img, SBL_SIZE);
-      Fw->Read (Fw, &Len, (VOID *)(UINTN)Img);
-      Fw->Close (Fw);
-      WriteBackDataCacheRange ((VOID *)(UINTN)Img, SBL_SIZE);
-      Log (L"  SBL: %u bytes at %08x, starts %08x\n", (UINT32)Len, (UINT32)Img, *(UINT32 *)(UINTN)Img);
-
-      W32 (PCIE_DBI + DBI_MSI_INTR0_STAT, 0xFFFFFFFF);
-      W32 (PCIE_MEM + Bhi + BHI_STATUS, 0);
-      W32 (PCIE_MEM + Bhi + BHI_IMGADDR_HIGH, (UINT32)RShiftU64 (Img, 32));
-      W32 (PCIE_MEM + Bhi + BHI_IMGADDR_LOW, (UINT32)Img);
-      W32 (PCIE_MEM + Bhi + BHI_IMGSIZE, (UINT32)Len);
-      W32 (PCIE_MEM + Bhi + BHI_IMGTXDB, 0x5A5A1234 & 0x3FFFFFFF);  // session id (seq-num mask)
-      for (i = 0; i < 3000; i++) {
-        Bs  = R32 (PCIE_MEM + Bhi + BHI_STATUS);
-        Ee  = R32 (PCIE_MEM + Bhi + BHI_EXECENV);
-        St  = R32 (PCIE_DBI + DBI_MSI_INTR0_STAT);
-        if ((Bs != LastBs) || (Ee != LastEe)) {
-          Log (L"    %4u ms: BHI status %08x (bits 31:30: 2 ok, 3 error) execenv %08x errcode %08x MHISTATUS %08x MSI %08x\n",
-               i, Bs, Ee, R32 (PCIE_MEM + Bhi + BHI_ERRCODE), R32 (PCIE_MEM + 0x48), St);
-          LastBs = Bs;
-          LastEe = Ee;
-        }
-        // No break on an error reading: the first run saw BHI_STATUS FFFFFFFF 1 ms in and
-        // stopped there; that may be a transient read while the chip is busy. Watch all 3 s.
-        if ((St != 0) && (((Bs >> 30) & 3) == 2)) {
-          break;                                                     // loaded, and the MSI came
-        }
-        gBS->Stall (1000);
-      }
+    St  = BhiTry (Bhi, L"\\EFI\\r8s\\amss.bin", 0xFFFFFFFF, "A (phone amss.bin)");
+    if (St == 0) {
+      St = BhiTry (Bhi, L"\\EFI\\r8s\\wlanfw.bin", 0xFFFFFFFF, "B (Windows wlanfw.bin)");
+    }
+    if (St == 0) {
+      St = BhiTry (Bhi, L"\\EFI\\r8s\\amss.bin", 0x9FFFFFFF, "C (amss.bin, low buffer)");
     }
   }
   St = R32 (PCIE_DBI + DBI_MSI_INTR0_STAT);

@@ -94,6 +94,11 @@ try {
     } else {
         Write-Host "No <work folder>\wifi-fw\*amss*.bin (run Pull-WifiFw.ps1): the probe skips the firmware step." -ForegroundColor Yellow
     }
+    $wfw = Join-Path $script:DefaultDataDir "wifi-driver\wlanfw20.mbn"     # Qualcomm's Windows build, for comparison
+    if (Test-Path $wfw) {
+        Write-Host "Copying wlanfw20.mbn to the esp (\EFI\r8s\wlanfw.bin)"
+        Invoke-Adb push $wfw /tmp/esp/EFI/r8s/wlanfw.bin | Out-Null
+    }
     Invoke-PhoneShell "rm -f /tmp/esp/r8s-probe.txt" | Out-Null
     Write-Host (Invoke-PhoneShell "ls -l /tmp/esp/r8s-probe.cfg /tmp/esp/EFI/r8s/ 2>&1")
 } finally {
