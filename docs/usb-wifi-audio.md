@@ -282,3 +282,11 @@ R8sProbe now programs that (target = a reserved page below 4 GB), points the end
 MSI capability at it (data 0, up to 16 vectors), and self-tests: BHI_INTVEC = 0 plus
 MHICTRL.RESET should make the chip send an MSI, seen in PCIE_MSI_INTR0_STATUS.
 `R8sPcieMsi` = {target, vectors} for Windows.
+
+### Step 3: interrupts, part 2
+
+PCW0's _CRS now has ELBI, DBI and Interrupt 346 (level, shared). r8spcie's ISR clears
+ELBI IRQ_PULSE and PCIE_MSI_INTR0_STATUS and counts; after the interrupt is connected it
+resets the chip's MHI once (the chip answers with an MSI). Registry: IrqCount, MsiCount,
+MsiStatusSeen, MhiStatusBefore. Next: give the child the shared line for Qualcomm's driver.
+Needs the UEFI with the new _CRS: with an older one r8spcie's interrupt has no resource.

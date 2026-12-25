@@ -29,6 +29,11 @@
 #define QCA_CFG_PHYSICAL_ADDRESS   0x11FFE000ULL
 #define QCA_CFG_LENGTH             0x2000
 #define PCI_CFG_SPACE              0x1000      /* what the window can show: 4 KB */
+#define ELBI_PHYSICAL              0x133B0000ULL
+#define DBI_PHYSICAL               0x133F0000ULL
+#define ELBI_IRQ_PULSE             0x000
+#define ELBI_IRQ_MSI_RISE          (1UL << 29)
+#define DBI_MSI_INTR0_STATUS       0x830
 
 static const GUID R8sPcieVarGuid = { 0x7a3c2e51, 0x9b44, 0x4d0e, { 0x8f, 0x21, 0x6c, 0x5a, 0x0b, 0x13, 0xd9, 0xe2 } };
 
@@ -41,6 +46,15 @@ typedef struct _DEVICE_CONTEXT {
   ULONGLONG BarAddress;
   ULONGLONG BarSize;
   BOOLEAN   ChildCreated;
+  PUCHAR    Elbi;
+  PUCHAR    Dbi;
+  PUCHAR    Bar;
+  WDFINTERRUPT Interrupt;
+  WDFTIMER  Timer;
+  volatile LONG MsiCount;       /* interrupts with an MSI status bit */
+  volatile LONG IrqCount;       /* every call of the ISR that found something */
+  volatile LONG StatusSeen;     /* OR of all PCIE_MSI_INTR0_STATUS values */
+  LONG      Reported;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
@@ -56,6 +70,9 @@ EVT_WDF_DRIVER_DEVICE_ADD EvtDriverDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE EvtDevicePrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE EvtDeviceReleaseHardware;
 EVT_WDF_DEVICE_RESOURCES_QUERY EvtChildResourcesQuery;
+EVT_WDF_INTERRUPT_ISR EvtIsr;
+EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED EvtD0EntryPostInterruptsEnabled;
+EVT_WDF_TIMER EvtReportTimer;
 EVT_WDF_DEVICE_RESOURCE_REQUIREMENTS_QUERY EvtChildResourceRequirementsQuery;
 
 static VOID
@@ -348,6 +365,85 @@ CreatePciChild(_In_ WDFDEVICE Parent)
   return status;
 }
 
+/* ---- interrupts: the DesignWare MSI controller's line ---- */
+
+/*
+ * Level line: ELBI IRQ_PULSE bit 29 says an MSI arrived; PCIE_MSI_INTR0_STATUS says which
+ * vector(s). Both are write-1-to-clear. For now the bus counts them (step 3 test); next,
+ * the child (Qualcomm's driver) gets the line too.
+ */
+BOOLEAN
+EvtIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
+{
+  PDEVICE_CONTEXT ctx = DeviceGetContext(WdfInterruptGetDevice(Interrupt));
+  ULONG pulse, status;
+
+  UNREFERENCED_PARAMETER(MessageID);
+  if (ctx->Elbi == NULL || ctx->Dbi == NULL) {
+    return FALSE;
+  }
+  pulse = READ_REGISTER_ULONG((PULONG)(ctx->Elbi + ELBI_IRQ_PULSE));
+  status = READ_REGISTER_ULONG((PULONG)(ctx->Dbi + DBI_MSI_INTR0_STATUS));
+  if (pulse == 0 && status == 0) {
+    return FALSE;
+  }
+  if (status != 0) {
+    WRITE_REGISTER_ULONG((PULONG)(ctx->Dbi + DBI_MSI_INTR0_STATUS), status);
+    InterlockedIncrement(&ctx->MsiCount);
+    InterlockedOr(&ctx->StatusSeen, (LONG)status);
+  }
+  WRITE_REGISTER_ULONG((PULONG)(ctx->Elbi + ELBI_IRQ_PULSE), pulse);
+  InterlockedIncrement(&ctx->IrqCount);
+  return TRUE;
+}
+
+/* Every 2 s at PASSIVE_LEVEL (one-shot timer that restarts itself: passive timers can't be
+   periodic): the counters to the registry, when they changed. */
+VOID
+EvtReportTimer(_In_ WDFTIMER Timer)
+{
+  WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
+  PDEVICE_CONTEXT ctx = DeviceGetContext(device);
+  LONG n = ctx->IrqCount;
+
+  if (n != ctx->Reported) {
+    ctx->Reported = n;
+    SetValue(device, L"IrqCount", (ULONG)n);
+    SetValue(device, L"MsiCount", (ULONG)ctx->MsiCount);
+    SetValue(device, L"MsiStatusSeen", (ULONG)ctx->StatusSeen);
+  }
+  WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(2000));
+}
+
+/*
+ * Test: with the interrupt connected, reset the chip's MHI (BHI_INTVEC = 0, MHICTRL.RESET).
+ * The chip answers with an MSI, which should show up as MsiCount in the registry.
+ */
+NTSTATUS
+EvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE PreviousState)
+{
+  PDEVICE_CONTEXT ctx = DeviceGetContext(Device);
+  ULONG bhi;
+
+  UNREFERENCED_PARAMETER(PreviousState);
+  SetValue(Device, L"IrqCount", 0);
+  SetValue(Device, L"MsiCount", 0);
+  if (ctx->Bar == NULL || ctx->Elbi == NULL) {
+    return STATUS_SUCCESS;
+  }
+  bhi = READ_REGISTER_ULONG((PULONG)(ctx->Bar + 0x28));
+  SetValue(Device, L"MhiStatusBefore", READ_REGISTER_ULONG((PULONG)(ctx->Bar + 0x48)));
+  if (bhi != 0 && bhi + 0x40 <= ctx->BarSize) {
+    WRITE_REGISTER_ULONG((PULONG)(ctx->Bar + bhi + 0x3C), 0);       /* BHI_INTVEC = vector 0 */
+  }
+  WRITE_REGISTER_ULONG((PULONG)(ctx->Bar + 0x38),
+                       READ_REGISTER_ULONG((PULONG)(ctx->Bar + 0x38)) | 0x2);   /* MHI_RESET */
+  if (ctx->Timer != NULL) {
+    WdfTimerStart(ctx->Timer, WDF_REL_TIMEOUT_IN_MS(2000));
+  }
+  return STATUS_SUCCESS;
+}
+
 /* ---- the bus device (ACPI\RWOA0008) ---- */
 
 NTSTATUS
@@ -369,6 +465,18 @@ EvtDevicePrepareHardware(
     return STATUS_SUCCESS;
   }
   SetValue(Device, L"LinkUp", 1);
+
+  for (index = 0; index < count; index++) {
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR r = WdfCmResourceListGetDescriptor(ResourcesTranslated, index);
+
+    if (r != NULL && r->Type == CmResourceTypeMemory) {
+      if (r->u.Memory.Start.QuadPart == (LONGLONG)ELBI_PHYSICAL && ctx->Elbi == NULL) {
+        ctx->Elbi = (PUCHAR)MmMapIoSpace(r->u.Memory.Start, 0x1000, MmNonCached);
+      } else if (r->u.Memory.Start.QuadPart == (LONGLONG)DBI_PHYSICAL && ctx->Dbi == NULL) {
+        ctx->Dbi = (PUCHAR)MmMapIoSpace(r->u.Memory.Start, 0x1000, MmNonCached);
+      }
+    }
+  }
 
   for (index = 0; index < count; index++) {
     PCM_PARTIAL_RESOURCE_DESCRIPTOR resource =
@@ -398,8 +506,12 @@ EvtDevicePrepareHardware(
     SetValue(Device, L"Subsystem", ctx->Subsystem);
 
     if (GetBar(&ctx->BarAddress, &ctx->BarSize)) {
+      PHYSICAL_ADDRESS pa;
+
       SetValue(Device, L"BarAddress", (ULONG)ctx->BarAddress);
       SetValue(Device, L"BarSize", (ULONG)ctx->BarSize);
+      pa.QuadPart = (LONGLONG)ctx->BarAddress;
+      ctx->Bar = (PUCHAR)MmMapIoSpace(pa, 0x1000, MmNonCached);   /* MHI registers only */
     } else {
       SetValue(Device, L"BarAddress", 0);
     }
@@ -426,9 +538,24 @@ EvtDeviceReleaseHardware(
   PDEVICE_CONTEXT ctx = DeviceGetContext(Device);
 
   UNREFERENCED_PARAMETER(ResourcesTranslated);
+  if (ctx->Timer != NULL) {
+    WdfTimerStop(ctx->Timer, TRUE);
+  }
   if (ctx->CfgBase != NULL) {
     MmUnmapIoSpace(ctx->CfgBase, QCA_CFG_LENGTH);
     ctx->CfgBase = NULL;
+  }
+  if (ctx->Bar != NULL) {
+    MmUnmapIoSpace(ctx->Bar, 0x1000);
+    ctx->Bar = NULL;
+  }
+  if (ctx->Elbi != NULL) {
+    MmUnmapIoSpace(ctx->Elbi, 0x1000);
+    ctx->Elbi = NULL;
+  }
+  if (ctx->Dbi != NULL) {
+    MmUnmapIoSpace(ctx->Dbi, 0x1000);
+    ctx->Dbi = NULL;
   }
   return STATUS_SUCCESS;
 }
@@ -447,6 +574,7 @@ EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
   WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCallbacks);
   pnpCallbacks.EvtDevicePrepareHardware = EvtDevicePrepareHardware;
   pnpCallbacks.EvtDeviceReleaseHardware = EvtDeviceReleaseHardware;
+  pnpCallbacks.EvtDeviceD0EntryPostInterruptsEnabled = EvtD0EntryPostInterruptsEnabled;
   WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCallbacks);
 
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, DEVICE_CONTEXT);
@@ -458,6 +586,26 @@ EvtDriverDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
   ctx = DeviceGetContext(device);
   RtlZeroMemory(ctx, sizeof(*ctx));
   KeInitializeSpinLock(&ctx->CfgLock);
+
+  {
+    WDF_INTERRUPT_CONFIG ic;
+    WDF_TIMER_CONFIG tc;
+    WDF_OBJECT_ATTRIBUTES ta;
+
+    WDF_INTERRUPT_CONFIG_INIT(&ic, EvtIsr, NULL);
+    status = WdfInterruptCreate(device, &ic, WDF_NO_OBJECT_ATTRIBUTES, &ctx->Interrupt);
+    if (!NT_SUCCESS(status)) {
+      ctx->Interrupt = NULL;            /* an older UEFI without the interrupt in _CRS */
+    }
+    WDF_TIMER_CONFIG_INIT(&tc, EvtReportTimer);
+    WDF_OBJECT_ATTRIBUTES_INIT(&ta);
+    ta.ParentObject = device;
+    ta.ExecutionLevel = WdfExecutionLevelPassive;
+    status = WdfTimerCreate(&tc, &ta, &ctx->Timer);
+    if (!NT_SUCCESS(status)) {
+      ctx->Timer = NULL;
+    }
+  }
   return STATUS_SUCCESS;
 }
 

@@ -169,9 +169,14 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "SAMSUN", "S5E9830 ", 4)
             // this boot (UEFI variable R8sPcieUp); otherwise it leaves the hardware alone.
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
 
+            // CFG0, ELBI, DBI, and the controller's one interrupt (SPI 314 = GSIV 346, level;
+            // Samsung's DT: INTREQ__PCIE_GEN2). MSIs from the chip arrive on it.
             Name (_CRS, ResourceTemplate ()
             {
                 Memory32Fixed (ReadWrite, 0x11FFE000, 0x00002000)
+                Memory32Fixed (ReadWrite, 0x133B0000, 0x00001000)
+                Memory32Fixed (ReadWrite, 0x133F0000, 0x00001000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Shared) { 346 }
             })
         }
 
