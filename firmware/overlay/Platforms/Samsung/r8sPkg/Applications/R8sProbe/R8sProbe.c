@@ -1764,6 +1764,33 @@ GpuClockLog (
        (P != 0) ? (UINT32)((26ULL * M) / ((UINT64)P << S)) : 0, R32 (G3D_CMU_TOP + 0x100));
 }
 
+// "nogpu": the G3D domain off (embedded_g3d_off), so ACPI's GPU0 _STA says absent and Windows
+// does not load r8sgpu. The bootloader leaves the GPU on, so this is the only way to keep it out.
+STATIC
+VOID
+GpuOff (
+  VOID
+  )
+{
+  UINT32  i;
+
+  if (!MapIo (G3D_CMU_TOP, 0x1000, L"CMU_TOP") || !MapIo (G3D_CMU, 0x4000, L"CMU_G3D")) {
+    return;
+  }
+  if (!(R32 (PMU_BASE + G3D_PMU_STAT) & 1)) {
+    Log (L"GPU: already off\n");
+    return;
+  }
+  CLR32 (PMU_BASE + G3D_PMU_CFG, BIT0);
+  for (i = 0; (i < 1000) && (R32 (PMU_BASE + G3D_PMU_STAT) & 1); i++) {
+    gBS->Stall (10);
+  }
+  CLR32 (G3D_CMU + 0x600, BIT4);
+  CLR32 (G3D_CMU_TOP + 0x100, BIT4);
+  W32 (G3D_CMU_TOP + 0x104, 0x10000001);
+  Log (L"GPU: switched off for Windows (STATUS %x after %d polls)\n", R32 (PMU_BASE + G3D_PMU_STAT), i);
+}
+
 // TRUE when the G3D domain is on, the GPU's registers are reachable and GPU_ID looks like a Mali.
 STATIC
 BOOLEAN
@@ -2390,10 +2417,16 @@ R8sProbeMain (
     CamTest (Ipc);
     goto Done;
   }
-  if ((AsciiStrStr (Mode, "boot") != NULL) && (AsciiStrStr (Mode, "gpu") == NULL)) {
+  if (AsciiStrStr (Mode, "nogpu") != NULL) {
+    GpuClockLog ();
+    GpuOff ();                          // rescue: no GPU0 device, Windows keeps Basic Display
+    if (mQuiet) {
+      Print (L"GPU: off\n");
+    }
+  } else if ((AsciiStrStr (Mode, "boot") != NULL) && (AsciiStrStr (Mode, "gpu") == NULL)) {
     GpuClockLog ();                     // read only: what the bootloader left the GPU at
   }
-  if (AsciiStrStr (Mode, "gpu") != NULL) {
+  if ((AsciiStrStr (Mode, "gpu") != NULL) && (AsciiStrStr (Mode, "nogpu") == NULL)) {
     // "gputest" (once) or "... gpu" in the boot mode: G3D domain on and left on for Windows' r8sgpu.
     Log (L"--- GPU power for Windows ---\n");
     mGpuMode = Mode;

@@ -26,7 +26,7 @@ Status: **built. The UEFI power-on works (2026-12-26): GPU_ID 0x90800011 (G77 r0
 4. Windows: Settings > Accessibility > Visual effects > Transparency effects **off** (Sexynos-WOA advises this). Then an admin Command Prompt: `mountvol S: /S`, `S:\drv.cmd`, restart.
 5. Admin Command Prompt: `S:\gpu.cmd`. TWRP: `.\Pull-Logs.ps1`.
 
-To turn the GPU off again (for example after a crash at boot): TWRP, `.\Probe-Wifi.ps1 -Mode boot -Reboot` (without `-Gpu`). The GPU0 device then disappears and Windows goes back to the Basic Display Driver.
+Samsung's bootloader leaves the GPU powered, so Windows finds it (and loads r8sgpu) even without `-Gpu`; `-Gpu` only adds the register unlock and the ACPM clock request. To keep the driver out (for example after a crash at boot): TWRP, `.\Probe-Wifi.ps1 -Mode boot -NoGpu -Reboot`. The UEFI then switches the GPU off, GPU0 disappears and Windows goes back to the Basic Display Driver.
 
 ## Variants
 

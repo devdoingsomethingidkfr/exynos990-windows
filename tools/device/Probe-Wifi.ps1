@@ -14,6 +14,8 @@
     -Mode camtest  once: power each camera, give it its clock, read its ID over I2C (logged).
                  -CamOpts 0..3 (one camera), nomclk, vset, slow, keep, scan (docs/camera.md).
     -Mode boot -Gpu  the normal every-boot mode plus the GPU power-on (needed by r8sgpu.sys).
+    -Mode boot -NoGpu  rescue: the GPU switched off at boot, so Windows doesn't load r8sgpu
+                 (the bootloader leaves the GPU on: without this Windows always finds it).
     -GpuOpts a,b     GPU power-on variants, e.g. -GpuOpts low,bus : low (156 MHz), mid (572 MHz),
                  nodvfs (no ACPM), noprep (PMU only), bus (bus muxes), gates (clock gates forced
                  on), s2mpu / s2mpuw (grant RAM to the GPU's S2MPUs). Works with -Mode gputest too.
@@ -30,6 +32,7 @@
 param(
     [ValidateSet("acpm", "wifi", "boot", "usbtest", "sndtest", "gputest", "camtest")][string]$Mode = "acpm",
     [switch]$Gpu,       # with -Mode boot: also power the GPU on every boot (for r8sgpu.sys)
+    [switch]$NoGpu,     # with -Mode boot: switch the GPU off so Windows doesn't load r8sgpu (rescue)
     [ValidateSet("0", "1", "2", "3", "nomclk", "vset", "slow", "keep", "scan")][string[]]$CamOpts = @(),  # camtest variants (docs/camera.md)
     [ValidateSet("low", "mid", "nodvfs", "noprep", "bus", "gates", "s2mpu", "s2mpuw")][string[]]$GpuOpts = @(),  # GPU power-on variants (docs/gpu.md)
     [switch]$Off,       # remove the cfg (stops "boot" mode)
@@ -108,7 +111,7 @@ try {
     Remove-Item $nshLocal -ErrorAction SilentlyContinue
 
     $cfgLocal = Join-Path $env:TEMP "r8s-probe.cfg"
-    $text = if ($Mode -eq "boot") { if ($Gpu -or $GpuOpts) { "wifi boot gpu" } else { "wifi boot" } } else { $Mode }
+    $text = if ($Mode -eq "boot") { if ($NoGpu) { "wifi boot nogpu" } elseif ($Gpu -or $GpuOpts) { "wifi boot gpu" } else { "wifi boot" } } else { $Mode }
     foreach ($o in $GpuOpts) { $text += " gpu$o" }
     foreach ($o in $CamOpts) { $text += " cam$o" }
     [IO.File]::WriteAllText($cfgLocal, $text, [Text.Encoding]::ASCII)
