@@ -166,7 +166,7 @@ PENDPOINT_MINIPAIR  g_CaptureEndpoints[] =
     &MicArray1Miniports,
 };
 
-#define g_cCaptureEndpoints 0   // r8saudio: no capture endpoint yet (the sample's was a tone generator)
+#define g_cCaptureEndpoints (SIZEOF_ARRAY(g_CaptureEndpoints))
 
 //=============================================================================
 //
