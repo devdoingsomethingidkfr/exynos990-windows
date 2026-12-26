@@ -14,15 +14,16 @@ rem   S:\gpuv.cmd K   B + C together
 rem   S:\gpuv.cmd L   C + G + J (slowest, safest rendering)
 rem   S:\gpuv.cmd M   hard GPU reset at start (if the first boot after TWRP hangs the GPU)
 rem   S:\gpuv.cmd N   screen copy on one core (to compare with the default 4)
+rem   S:\gpuv.cmd S   zero-copy display (ScanOut): the screen reads the GPU's frames directly, no copy
 rem   S:\gpuv.cmd X   turn the driver off (Basic Display comes back after a restart)
 rem   S:\gpuv.cmd Y   turn it back on
 if not exist S:\EFI mountvol S: /S
 set K="HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RWOA000A\0\Device Parameters"
 set V=%1
-if "%V%"=="" (echo Give a letter, A to N, X or Y. See the top of S:\gpuv.cmd. & exit /b 1)
+if "%V%"=="" (echo Give a letter, A to N, S, X or Y. See the top of S:\gpuv.cmd. & exit /b 1)
 if /i "%V%"=="X" (pnputil /disable-device "ACPI\RWOA000A\0" & echo Driver off. Restart Windows. & exit /b 0)
 if /i "%V%"=="Y" (pnputil /enable-device "ACPI\RWOA000A\0" & echo Driver on. Restart Windows. & exit /b 0)
-for %%n in (R8sMmu R8sShare R8sCached R8sQuirks R8sReset R8sCores R8sProdId R8sNoGpu UmdDdi R8sJsFlush R8sCoherency R8sMemattrLo R8sMemattrHi R8sCopyThreads) do reg delete %K% /v %%n /f >nul 2>&1
+for %%n in (R8sMmu R8sShare R8sCached R8sQuirks R8sReset R8sCores R8sProdId R8sNoGpu UmdDdi R8sJsFlush R8sCoherency R8sMemattrLo R8sMemattrHi R8sCopyThreads ScanOut) do reg delete %K% /v %%n /f >nul 2>&1
 if /i "%V%"=="B" call :set R8sMmu 1
 if /i "%V%"=="C" call :set R8sCached 0
 if /i "%V%"=="D" call :set R8sShare 1
@@ -35,6 +36,7 @@ if /i "%V%"=="J" call :set UmdDdi 100
 if /i "%V%"=="K" (call :set R8sMmu 1 & call :set R8sCached 0)
 if /i "%V%"=="M" call :set R8sReset 2
 if /i "%V%"=="N" call :set R8sCopyThreads 1
+if /i "%V%"=="S" call :set ScanOut 1
 if /i "%V%"=="L" (call :set R8sCached 0 & call :set R8sCores 1 & call :set UmdDdi 100)
 echo %V%> S:\r8s-gpuvariant.txt
 echo Variant %V% set. Restart Windows, then S:\gpu.cmd to save the driver's log.

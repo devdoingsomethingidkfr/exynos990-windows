@@ -122,10 +122,21 @@ NTSTATUS MwEscapeVdecCall(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc)
     return STATUS_NOT_SUPPORTED;
 }
 
-/* ---- scan-out: DECON_F window 5, DMA G0, non-VM SysMMU_DPU1 ---- */
+/* ---- scan-out (r8s, Exynos 990): DECON_F window 5, IDMA channel 0, SysMMU_DPU0 ----
+ * The S8 driver's zero-copy path, ported (2026-12-26). The panel is window 5 fed by IDMA
+ * channel 0 at 0x19091000 reading the UEFI framebuffer 0xF1000000 (R8sProbe dputest: a base
+ * address change latched in 7 ms). Channel 0 is SysMMU_DPU0's port L0 (sysmmu@19100000,
+ * "L0, L5"); the SysMMU stitches Windows' scattered primary pages into one IOVA range the DMA
+ * reads. Its registers are found at run time: SysMMU v7 (plain) or v8 with VCR ("VM" registers
+ * at +0x8000: FLPT base 0x800C, invalidate 0x8010, CTRL_VM 0x8000), as exynos-iommu.c decides.
+ * ScanOut = 1 in Device Parameters turns it on (S:\gpuv.cmd S); off by default. */
+#define SCAN_DECON_PA        0x19050000u
+#define SCAN_DMA_PA          0x19091000u
+#define SCAN_MMU_PA          0x19100000u
+#define SCAN_MMU_LEN         0x9000u
 #define SCAN_SECTION         0x100000u
 #define SCAN_ALIAS           0x10000000u
-#define SCAN_GOP             0xCC000000u
+#define SCAN_GOP             0xF1000000u
 #define SCAN_DIR_SIZE        0x4000u
 #define SCAN_TABLE_SIZE      0x400u
 #define DMA_ENABLE           0x000u
@@ -146,6 +157,15 @@ NTSTATUS MwEscapeVdecCall(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc)
 #define SMMU_FAULT_ADDRESS   0x070u
 #define SMMU_ENABLE          5u
 #define SMMU_BLOCK           7u
+#define SMMU_CAPA0           0x030u
+#define SMMU_CAPA1           0x038u
+#define SMMU_CTRL_VM         0x8000u
+#define SMMU_CFG_VM          0x8004u
+
+/* Where this SysMMU keeps its page-table base and invalidate registers (v8 VCR: +0x8000). */
+static ULONG ScanPtReg = SMMU_PT, ScanFlushReg = SMMU_FLUSH;
+static BOOLEAN ScanVcr;
+static ULONG ScanOriginalCtrlVm, ScanOriginalCfgVm;
 
 static ULONG ScanRead(const UCHAR *Regs, ULONG Offset)
 {
@@ -196,15 +216,22 @@ static PUCHAR ScanMapResource(MW_ADAPTER *A, ULONG Address, ULONG Length)
 
 static BOOLEAN ScanSetBase(MW_ADAPTER *A, ULONG Address)
 {
-    ULONG enable = ScanRead(A->ScanDma, DMA_ENABLE);
+    /* As Jesvi-iOS's flipNow(): the base, then a shadow update of the global set and the
+     * window; DECON takes it at the next TE (command mode), within a frame. No force-latch,
+     * no trigger change (the S8 needed those; the 990 latched without them in dputest). */
+    KeMemoryBarrier();
     ScanWrite(A->ScanDma, DMA_BASE, Address);
-    ScanWrite(A->ScanDma, DMA_ENABLE, enable | DMA_FORCE_LATCH);
-    ScanWrite(A->ScanDecon, DECON_UPDATE, DECON_UPDATE_WINDOW5);
-    ScanWrite(A->ScanDecon, DECON_TRIGGER, (A->ScanOriginalTrigger & ~0x1010u) | 1u);
-    for (ULONG i = 0; i < 50; i++) {
+    ScanWrite(A->ScanDecon, DECON_UPDATE, ScanRead(A->ScanDecon, DECON_UPDATE) | DECON_UPDATE_WINDOW5);
+    for (ULONG i = 0; i < 40; i++) {
         if (ScanRead(A->ScanDma, DMA_SHADOW_BASE) == Address)
             return TRUE;
-        KeStallExecutionProcessor(10);
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            LARGE_INTEGER ms;
+            ms.QuadPart = -10000;
+            KeDelayExecutionThread(KernelMode, FALSE, &ms);
+        } else {
+            KeStallExecutionProcessor(50);
+        }
     }
     return ScanRead(A->ScanDma, DMA_SHADOW_BASE) == Address;
 }
@@ -248,7 +275,7 @@ static void ScanReleaseResources(MW_ADAPTER *A)
         A->ScanTables = NULL;
     }
     if (A->ScanMmu != NULL) {
-        MmUnmapIoSpace(A->ScanMmu, 0x3000);
+        MmUnmapIoSpace(A->ScanMmu, SCAN_MMU_LEN);
         A->ScanMmu = NULL;
     }
     if (A->ScanDma != NULL) {
@@ -266,19 +293,21 @@ static BOOLEAN ScanEnable(MW_ADAPTER *A)
     if (ScanRead(A->ScanMmu, SMMU_CTRL) != A->ScanOriginalCtrl ||
         ScanRead(A->ScanDma, DMA_SHADOW_BASE) != SCAN_GOP)
         return FALSE;
-    ScanWrite(A->ScanMmu, SMMU_CFG, A->ScanOriginalCfg | (0xFu << 7) | (1u << 20) | 4u);
     ULONG pt = (ULONG)(A->ScanTablesPa.QuadPart >> PAGE_SHIFT);
-    ScanWrite(A->ScanMmu, SMMU_PT, pt);
-    ScanWrite(A->ScanMmu, SMMU_FLUSH, 1);
+    /* exynos-iommu-reg.h __sysmmu_enable_nocount: (block,) cfg, FLPT base, invalidate all, enable. */
+    ScanWrite(A->ScanMmu, ScanPtReg, pt);
+    ScanWrite(A->ScanMmu, ScanFlushReg, 1);
     ScanWrite(A->ScanMmu, SMMU_CLEAR, MAXULONG);
     ScanWrite(A->ScanMmu, SMMU_CTRL, SMMU_ENABLE);
-    if (ScanRead(A->ScanMmu, SMMU_PT) != pt || !ScanBlockRequests(A)) {
+    if (ScanVcr)
+        ScanWrite(A->ScanMmu, SMMU_CTRL_VM, SMMU_ENABLE);
+    if (ScanRead(A->ScanMmu, ScanPtReg) != pt) {
+        if (ScanVcr)
+            ScanWrite(A->ScanMmu, SMMU_CTRL_VM, ScanOriginalCtrlVm);
         ScanWrite(A->ScanMmu, SMMU_CTRL, A->ScanOriginalCtrl);
-        ScanWrite(A->ScanMmu, SMMU_CFG, A->ScanOriginalCfg);
-        ScanWrite(A->ScanMmu, SMMU_PT, A->ScanOriginalPt);
+        ScanWrite(A->ScanMmu, ScanPtReg, A->ScanOriginalPt);
         return FALSE;
     }
-    ScanWrite(A->ScanMmu, SMMU_CTRL, SMMU_ENABLE);
     A->ScanPaging = TRUE;
     A->ScanBlocked = FALSE;
     A->ScanOn = 1;
@@ -290,24 +319,48 @@ void MwScanStart(MW_ADAPTER *A)
     A->ScanSetting = MwSetting(A, L"ScanOut", 0) != 0;
     ULONG state = 1;
     if (!A->ScanSetting || A->Fb.PhysicAddress.QuadPart != SCAN_GOP ||
-        A->Fb.Width != 1440 || A->Fb.Height != 2960 || A->Fb.Pitch != 5760)
+        A->Fb.Width != 1080 || A->Fb.Height != 2400 || A->Fb.Pitch != 4320)
         goto done;
     state = 2;
-    A->ScanDecon = ScanMapResource(A, 0x12860000, 0x1000);
-    A->ScanDma = ScanMapResource(A, 0x128B1000, 0x1000);
-    A->ScanMmu = ScanMapResource(A, 0x12910000, 0x3000);
+    A->ScanDecon = ScanMapResource(A, SCAN_DECON_PA, 0x1000);
+    A->ScanDma = ScanMapResource(A, SCAN_DMA_PA, 0x1000);
+    A->ScanMmu = ScanMapResource(A, SCAN_MMU_PA, SCAN_MMU_LEN);
     if (A->ScanDecon == NULL || A->ScanDma == NULL || A->ScanMmu == NULL)
         goto fail;
+    {
+        ULONG capa0 = ScanRead(A->ScanMmu, SMMU_CAPA0), capa1 = 0;
+        if ((capa0 >> 11) & 1)                      /* MMU_CAPA1_EXIST */
+            capa1 = ScanRead(A->ScanMmu, SMMU_CAPA1);
+        ScanVcr = ((capa1 >> 14) & 1) != 0;         /* MMU_CAPA1_VCR_ENABLED */
+        ScanPtReg = ScanVcr ? 0x800Cu : SMMU_PT;
+        ScanFlushReg = ScanVcr ? 0x8010u : SMMU_FLUSH;
+        MwLog(A, L"ScanMmuVersion", ScanRead(A->ScanMmu, SMMU_VERSION));
+        MwLog(A, L"ScanMmuCapa0", capa0);
+        MwLog(A, L"ScanMmuCapa1", capa1);
+        MwLog(A, L"ScanMmuCtrl", ScanRead(A->ScanMmu, SMMU_CTRL));
+        MwLog(A, L"ScanMmuCfg", ScanRead(A->ScanMmu, SMMU_CFG));
+        MwLog(A, L"ScanMmuPt", ScanRead(A->ScanMmu, ScanPtReg));
+        if (ScanVcr) {
+            ScanOriginalCtrlVm = ScanRead(A->ScanMmu, SMMU_CTRL_VM);
+            ScanOriginalCfgVm = ScanRead(A->ScanMmu, SMMU_CFG_VM);
+            MwLog(A, L"ScanMmuCtrlVm", ScanOriginalCtrlVm);
+        }
+        MwLog(A, L"ScanDmaBase", ScanRead(A->ScanDma, DMA_BASE));
+        MwLog(A, L"ScanDmaSize", ScanRead(A->ScanDma, 0x010));
+        MwLog(A, L"ScanPaths", ScanRead(A->ScanDecon, 0x214));
+        MwLog(A, L"ScanChannels", ScanRead(A->ScanDecon, 0x218));
+    }
     state = 3;
+    /* The UEFI's layout as R8sProbe found it: window 5 on (DATA_PATH_CONTROL_0 bit 20) fed by
+     * channel 0 (DATA_PATH_CONTROL_1 bits 22:20 = 0), 1080x2400 from 0xF1000000, and the
+     * SysMMU in bypass (CTRL enable bit clear). */
     if (ScanRead(A->ScanDma, DMA_BASE) != SCAN_GOP ||
         ScanRead(A->ScanDma, DMA_SHADOW_BASE) != SCAN_GOP ||
-        ScanRead(A->ScanDma, 0x008) != 0x02000000 ||
-        ScanRead(A->ScanDma, 0x010) != 0x0B9005A0 ||
-        (ScanRead(A->ScanDma, DMA_ENABLE) & 0x01000001u) != 0 ||
+        ScanRead(A->ScanDma, 0x010) != 0x09600438 ||
         (ScanRead(A->ScanDecon, 0x214) & 0x00333333u) != (1u << 20) ||
-        (ScanRead(A->ScanDecon, 0x218) & 0x00700000u) != (5u << 20) ||
-        ScanRead(A->ScanMmu, SMMU_VERSION) != 0x70000011u ||
-        ScanRead(A->ScanMmu, SMMU_CTRL) != 4u)
+        (ScanRead(A->ScanDecon, 0x218) & 0x00700000u) != 0 ||
+        (ScanRead(A->ScanMmu, SMMU_CTRL) & 1u) != 0 ||
+        (ScanVcr && (ScanRead(A->ScanMmu, SMMU_CTRL_VM) & 1u) != 0))
         goto fail;
 
     A->ScanSlotBytes = (ULONG)((A->FbSize + SCAN_SECTION - 1) & ~(SCAN_SECTION - 1));
@@ -333,7 +386,7 @@ void MwScanStart(MW_ADAPTER *A)
     KeMemoryBarrier();
     A->ScanOriginalCtrl = ScanRead(A->ScanMmu, SMMU_CTRL);
     A->ScanOriginalCfg = ScanRead(A->ScanMmu, SMMU_CFG);
-    A->ScanOriginalPt = ScanRead(A->ScanMmu, SMMU_PT);
+    A->ScanOriginalPt = ScanRead(A->ScanMmu, ScanPtReg);
     A->ScanOriginalTrigger = ScanRead(A->ScanDecon, DECON_TRIGGER);
     state = 5;
     if (!ScanEnable(A))
@@ -358,12 +411,13 @@ static BOOLEAN ScanDisable(MW_ADAPTER *A)
     ScanShowGop(A);
     if (A->ScanCurrentIova != 0 || ScanRead(A->ScanDma, DMA_SHADOW_BASE) != SCAN_GOP)
         return FALSE;
+    if (ScanVcr)
+        ScanWrite(A->ScanMmu, SMMU_CTRL_VM, ScanOriginalCtrlVm);
     ScanWrite(A->ScanMmu, SMMU_CTRL, A->ScanOriginalCtrl);
     ScanWrite(A->ScanMmu, SMMU_CFG, A->ScanOriginalCfg);
-    ScanWrite(A->ScanMmu, SMMU_PT, A->ScanOriginalPt);
-    ScanWrite(A->ScanMmu, SMMU_FLUSH, 1);
+    ScanWrite(A->ScanMmu, ScanPtReg, A->ScanOriginalPt);
+    ScanWrite(A->ScanMmu, ScanFlushReg, 1);
     ScanWrite(A->ScanMmu, SMMU_CLEAR, MAXULONG);
-    ScanWrite(A->ScanDecon, DECON_TRIGGER, A->ScanOriginalTrigger);
     A->ScanPaging = FALSE;
     A->ScanBlocked = FALSE;
     return TRUE;
@@ -575,7 +629,7 @@ void MwScanMap(MW_ADAPTER *A, struct _MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG P
         ptes[i] = ((ULONG)Pfn[i] << 8) | 0x0Eu;
     KeMemoryBarrier();
     if (A->ScanPaging)
-        ScanWrite(A->ScanMmu, SMMU_FLUSH, 1);
+        ScanWrite(A->ScanMmu, ScanFlushReg, 1);
     A->ScanSlot[slot] = P;
     P->ScanLastUse = 0;
     P->ScanIova = SCAN_ALIAS + slot * A->ScanSlotBytes;
@@ -626,7 +680,7 @@ void MwScanUnmap(MW_ADAPTER *A, struct _MW_ALLOCATION *P)
         RtlZeroMemory(ScanSlotPtes(A, slot), A->ScanSlotBytes / PAGE_SIZE * sizeof(ULONG));
     KeMemoryBarrier();
     if (A->ScanPaging)
-        ScanWrite(A->ScanMmu, SMMU_FLUSH, 1);
+        ScanWrite(A->ScanMmu, ScanFlushReg, 1);
     if (resume) {
         ScanWrite(A->ScanMmu, SMMU_CTRL, SMMU_ENABLE);
         A->ScanBlocked = FALSE;

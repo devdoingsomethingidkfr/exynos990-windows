@@ -204,6 +204,9 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "SAMSUN", "S5E9830 ", 4)
                 Memory32Fixed (ReadWrite, 0x18500000, 0x00005000)
                 Memory32Fixed (ReadWrite, 0x15862000, 0x00001000)
                 Memory32Fixed (ReadOnly, 0x1A330000, 0x00001000)   // CMU_TOP: PLL_G3D, to read the real clock
+                Memory32Fixed (ReadWrite, 0x19050000, 0x00001000)  // DECON_F (ScanOut: shadow update)
+                Memory32Fixed (ReadWrite, 0x19091000, 0x00001000)  // IDMA channel 0 (ScanOut: base address)
+                Memory32Fixed (ReadWrite, 0x19100000, 0x00009000)  // SysMMU_DPU0 (ScanOut: page tables)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 333 }
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 334 }
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 332 }
