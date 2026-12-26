@@ -45,6 +45,12 @@ try {
         foreach ($f in Get-ChildItem $pd -File) { Invoke-Adb push $f.FullName "/tmp/esp/r8s/wifipatch/$v/$($f.Name)" | Out-Null }
         Write-Host "Patched Wi-Fi driver $v copied (S:\wifi$($v.ToLower()).cmd in Windows)"
     }
+    $k8 = Join-Path $script:DefaultDataDir "k8"                # patched 8-core kernel (Patch-Kernel.ps1)
+    if (Test-Path (Join-Path $k8 "ntkrnl8.exe")) {
+        Invoke-PhoneShell "mkdir -p /tmp/esp/r8s/k8" | Out-Null
+        foreach ($n in "ntkrnl8.exe", "r8s-wifi-test.cer") { Invoke-Adb push (Join-Path $k8 $n) "/tmp/esp/r8s/k8/$n" | Out-Null }
+        Write-Host "Patched kernel copied (S:\k8on.cmd in Windows)"
+    }
     $wifi = Join-Path $script:DefaultDataDir "wifi-driver"      # Qualcomm's Wi-Fi driver, installed by S:\wifi.cmd
     if (Test-Path (Join-Path $wifi "qcwlan6800sc8180.inf")) {
         Invoke-PhoneShell "mkdir -p /tmp/esp/r8s/wifi" | Out-Null
