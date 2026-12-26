@@ -250,6 +250,23 @@ UsbHostOnExitBootServices (
   // global registers, so set what Samsung's dwc3_core_init sets here.
   MmioOr32 (Base + DWC3_GUCTL, DWC3_GUCTL_HSTINAUTORETRY | DWC3_GUCTL_SPRSCTRLTRANSEN);
 
+  //
+  // What Linux (TWRP, where the same hub, keyboard, LAN and storage work) leaves in the DWC3
+  // global registers, read from debugfs regdump with the hub attached (Dump-UsbTwrp.ps1,
+  // 2026-12-26). The difference that matters: Linux runs the USB 2.0 PHY interface 8 bits
+  // wide (PHYIF 0, USBTRDTIM 9); we had set 16 bits (Mu's device-mode setting), and every
+  // control transfer failed in Windows (Device Descriptor Request Failed, code 43). Also
+  // REFCLKPER 50 ns and the 200 us host device timeout in GUCTL, GUCTL1, bus burst config.
+  //
+  MmioWrite32 (Base + 0xC100, 0x2222000F);                       // GSBUSCFG0
+  MmioWrite32 (Base + 0xC104, 0x00002F00);                       // GSBUSCFG1
+  MmioWrite32 (Base + 0xC110, 0x32C91004);                       // GCTL (host, PWRDNSCALE)
+  MmioWrite32 (Base + 0xC11C, 0x01201988);                       // GUCTL1
+  MmioWrite32 (Base + 0xC12C, 0x0CA368C8);                       // GUCTL
+  MmioWrite32 (Base + DWC3_GUSB2PHYCFG (0), 0x00102540);         // 8-bit UTMI, TRDTIM 9, SUSPHY, ENBLSLPM
+  MmioWrite32 (Base + DWC3_GUSB3PIPECTL (0), 0x09021003);
+  gBS->Stall (100);
+
 #if R8S_USB2_ONLY
   // USB 2.0 only: hold the SuperSpeed (PIPE3) PHY in reset. Nothing sets up Samsung's USB3
   // combo PHY, and a USB 3 hub connected its SuperSpeed half first, which Windows could not
