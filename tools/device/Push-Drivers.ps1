@@ -59,7 +59,7 @@ try {
         Invoke-PhoneShell "mkdir -p /tmp/esp/r8s/dualboot" | Out-Null
         Invoke-Adb push $rta /tmp/esp/r8s/dualboot/Restart-To-Android.ps1 | Out-Null
     }
-    Write-Host (Invoke-PhoneShell "ls -R /tmp/esp/r8s | head -30; echo; echo S: commands:; cd /tmp/esp && ls *.cmd | tr "\n" " "")
+    Write-Host (Invoke-PhoneShell "ls -R /tmp/esp/r8s | head -30; echo; echo S: commands:; cd /tmp/esp && ls *.cmd | tr '\n' ' '")
 } finally {
     Invoke-PhoneShell "sync; umount /tmp/esp" | Out-Null
     Remove-Item $tmp -ErrorAction SilentlyContinue
