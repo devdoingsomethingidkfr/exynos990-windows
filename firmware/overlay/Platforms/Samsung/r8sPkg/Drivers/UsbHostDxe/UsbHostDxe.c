@@ -36,6 +36,7 @@
 // DWC3 GUCTL bits Samsung's kernel sets for this controller (drivers/usb/dwc3/core.c,
 // DT "enable_sprs_transfer = <1>"): host IN auto-retry, and sparse control transfers
 // (one control-transfer transaction per (micro)frame; fixes "device descriptor read" failures).
+#define R8S_USB2_ONLY              1        // see the end of the host init
 #define DWC3_GUCTL_HSTINAUTORETRY  BIT14
 #define DWC3_GUCTL_SPRSCTRLTRANSEN BIT17
 
@@ -248,6 +249,14 @@ UsbHostOnExitBootServices (
   // After the core soft reset: Windows' usbxhci never touches the DWC3
   // global registers, so set what Samsung's dwc3_core_init sets here.
   MmioOr32 (Base + DWC3_GUCTL, DWC3_GUCTL_HSTINAUTORETRY | DWC3_GUCTL_SPRSCTRLTRANSEN);
+
+#if R8S_USB2_ONLY
+  // USB 2.0 only: hold the SuperSpeed (PIPE3) PHY in reset. Nothing sets up Samsung's USB3
+  // combo PHY, and a USB 3 hub connected its SuperSpeed half first, which Windows could not
+  // talk to ("Device Descriptor Request Failed", code 43). With no SuperSpeed receiver the
+  // port never sees the SS termination and hubs and drives use their USB 2.0 side.
+  MmioOr32 (Base + DWC3_GUSB3PIPECTL (0), DWC3_GUSB3PIPECTL_PHYSOFTRST);
+#endif
 }
 
 EFI_STATUS
