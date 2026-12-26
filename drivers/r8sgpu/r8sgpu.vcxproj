@@ -57,6 +57,7 @@
     <ClCompile Include="wddm2x.c" />
     <ClCompile Include="maligpu.c" />
     <ClCompile Include="r8s_platform.c" />
+    <ClCompile Include="r8scopy.c" />
   </ItemGroup>
   <ItemGroup>
     <MASM Include="cache.asm" />

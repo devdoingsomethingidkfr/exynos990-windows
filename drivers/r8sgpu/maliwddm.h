@@ -1034,3 +1034,7 @@ static __inline BOOLEAN MwDualOn(const MW_ADAPTER *A)
 /* display.c's, for hpd.c */
 UINT MwPathDegrees(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION R);
 void MwSetRotation(MW_ADAPTER *A, UINT Deg, PCWSTR Why);
+
+/* r8scopy.c: the framebuffer copy over several cores (R8sCopyThreads). */
+void R8sParallelCopy(MW_ADAPTER *A, PUCHAR Dst, ULONG DstPitch, PUCHAR Src, ULONG SrcPitch, ULONG Bytes, ULONG Rows);
+void R8sParallelCopyStop(void);

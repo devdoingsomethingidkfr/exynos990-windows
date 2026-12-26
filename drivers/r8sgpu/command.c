@@ -1185,8 +1185,7 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
     w = min(P->Width ? P->Width : sw, sw);
     h = min(P->Height ? P->Height : sh, sh);
     pitch = P->Pitch ? P->Pitch : w * 4;
-    for (ULONG y = 0; y < h; y++)
-        RtlCopyMemory(A->FbVa + (SIZE_T)y * A->Fb.Pitch, src + (SIZE_T)y * pitch, (SIZE_T)w * 4);
+    R8sParallelCopy(A, A->FbVa, A->Fb.Pitch, src, pitch, w * 4, h);   /* r8scopy.c: several cores */
     A->FlipCopies++;
     A->LastPath = 2;
     MwTickAdd(&A->FlipCopyTicks, &A->FlipCopyMaxTicks, t0);
@@ -1497,6 +1496,7 @@ void MwCommandStop(MW_ADAPTER *A)
         A->CopyThread = NULL;
         ObDereferenceObject(t);
     }
+    R8sParallelCopyStop();
 }
 
 NTSTATUS APIENTRY MwSubmitCommand(IN_CONST_HANDLE hAdapter, const DXGKARG_SUBMITCOMMAND *Arg)
