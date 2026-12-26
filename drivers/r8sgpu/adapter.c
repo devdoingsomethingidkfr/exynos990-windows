@@ -146,6 +146,7 @@ static NTSTATUS APIENTRY MwAddDevice(IN_CONST_PDEVICE_OBJECT Pdo, OUT_PPVOID Con
     MwCommandInit(a);
     /* The probe's watchdog, from here so a hang in StartDevice is seen. */
     MwProbeStart(a);
+    MwAcpmStart(a);     /* r8s: temperatures, clocks, heat safety (R8sThermal) */
     MwBc("AddDevice: adapter context %p", a);
     *Context = a;
     return STATUS_SUCCESS;
@@ -596,6 +597,7 @@ static NTSTATUS APIENTRY MwRemoveDevice(IN_CONST_PVOID Context)
     }
     KeFlushQueuedDpcs();
     MwCommandFree(a);
+    MwAcpmStop(a);
     MwProbeStop(a);
     ExFreePoolWithTag(a, MW_TAG);
     return STATUS_SUCCESS;

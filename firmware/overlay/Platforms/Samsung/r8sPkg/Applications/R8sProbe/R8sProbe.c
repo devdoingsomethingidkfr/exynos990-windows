@@ -1841,6 +1841,15 @@ DpuDump (
          R32 (DPU_DMA (n) + 0x40), R32 (DPU_DMA (n) + 0x840), (n == mDpuCh) ? "  <- the panel's channel" : "");
   }
   Log (L"DPU: window %d on channel %d; the UEFI framebuffer (\"Display Reserved\") is at f1000000\n", mDpuWin, mDpuCh);
+  {
+    // The panel's real refresh: DECON FRAME_COUNT (+0x2A0) and TE_COUNT (+0x78) over 500 ms. The S20 FE mainline
+    // port (bshbsh404, exynos990-dpu.c) found S-Boot leaves the panel at ~118-120 Hz in command mode.
+    UINT32  F0 = MmioRead32 (D + 0x2A0), T0 = MmioRead32 (D + 0x78), F1, T1;
+    gBS->Stall (500000);
+    F1 = MmioRead32 (D + 0x2A0);
+    T1 = MmioRead32 (D + 0x78);
+    Log (L"DPU: panel refresh: %d frames/s (FRAME_COUNT %x -> %x), TE %d/s\n", (F1 - F0) * 2, F0, F1, (T1 - T0) * 2);
+  }
 }
 
 // "dputest" (once): colour bars below 4 GB into the panel's channel's BASE_Y8, latched by a shadow update

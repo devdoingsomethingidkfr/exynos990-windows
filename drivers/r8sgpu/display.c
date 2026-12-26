@@ -383,6 +383,14 @@ NTSTATUS MwDisplayStart(MW_ADAPTER *A)
     if (A->Hdmi.Level >= 3)
         (void)MwHpdReserve(A);
     MwScanStart(A);
+    /* r8s R8sHz120 (S:\gpuv.cmd H): the S20 FE's panel already refreshes at ~120 Hz as S-Boot leaves it (S20 FE
+     * mainline port, exynos990-dpu.c "the bootloader's TE runs ~118 Hz"), so Windows is told 120 and the TE-locked
+     * vsync (command.c VsyncTeTick) follows every panel frame. Only when the panel was measured >= 100 Hz. */
+    if (MwSetting(A, L"R8sHz120", 0) != 0 && A->PanelHz >= 100 && !A->EdidSize) {
+        A->TimingPixelRate = A->TimingTotalW * A->TimingTotalH * 120;
+        MwLog(A, L"Hz120", 1);
+        MwLog(A, L"TimingPixelRate", A->TimingPixelRate);
+    }
     /* Only with scan-out set up and not at HdmiHpd 3 (Hdmi.Switch is decided
      * later, in MwHpdStart; the level is known now): see "source modes". */
     A->Scaled = FALSE;

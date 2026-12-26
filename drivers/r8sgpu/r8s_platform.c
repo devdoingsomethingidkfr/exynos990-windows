@@ -303,6 +303,17 @@ void MwScanStart(MW_ADAPTER *A)
     A->ScanDma = ScanMapResource(A, SCAN_DMA_PA, 0x1000);
     if (A->ScanDecon == NULL || A->ScanDma == NULL)
         goto fail;
+    {
+        /* The panel's real refresh, from DECON FRAME_COUNT over 200 ms (S20 FE mainline port: S-Boot leaves it at
+         * ~118-120 Hz). R8sHz120 (display.c) reports 120 Hz to Windows only when this says >= 100. */
+        LARGE_INTEGER wait;
+        ULONG f0 = ScanRead(A->ScanDecon, 0x2A0), f1;
+        wait.QuadPart = -2000000;
+        KeDelayExecutionThread(KernelMode, FALSE, &wait);
+        f1 = ScanRead(A->ScanDecon, 0x2A0);
+        A->PanelHz = (f1 - f0) * 5;
+        MwLog(A, L"PanelHz", A->PanelHz);
+    }
     MwLog(A, L"ScanDmaBase", ScanRead(A->ScanDma, DMA_BASE));
     MwLog(A, L"ScanDmaShadow", ScanRead(A->ScanDma, DMA_SHADOW_BASE));
     MwLog(A, L"ScanDmaSize", ScanRead(A->ScanDma, 0x010));

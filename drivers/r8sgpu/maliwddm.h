@@ -540,6 +540,7 @@ struct _MW_ADAPTER {
     /* r8s VsyncTe (default 1, with ScanOut's DECON mapped): each vsync is the panel's real frame
      * start (DECON FRAME_COUNT changing), looked for from 2 ms before it is due. */
     BOOLEAN VsyncTe;
+    ULONG PanelHz;              /* r8s: measured at start (MwScanStart), 0 unknown */
     ULONG VsyncTeLast, VsyncTeHits, VsyncTeMiss, VsyncTePolls;
     LONGLONG VsyncTeFired;
     PHYSICAL_ADDRESS ScanAddr;
@@ -1046,3 +1047,7 @@ void MwSetRotation(MW_ADAPTER *A, UINT Deg, PCWSTR Why);
 /* r8scopy.c: the framebuffer copy over several cores (R8sCopyThreads). */
 void R8sParallelCopy(MW_ADAPTER *A, PUCHAR Dst, ULONG DstPitch, PUCHAR Src, ULONG SrcPitch, ULONG Bytes, ULONG Rows);
 void R8sParallelCopyStop(void);
+
+/* r8sacpm.c */
+void MwAcpmStart(MW_ADAPTER *A);
+void MwAcpmStop(MW_ADAPTER *A);

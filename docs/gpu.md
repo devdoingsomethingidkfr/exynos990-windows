@@ -68,3 +68,26 @@ Admin Command Prompt: `S:\gpuv.cmd <letter>`, restart. `S:\gpu.cmd` then records
 
 The registry values behind the letters (Device Parameters of `ACPI\RWOA000A\0`): `R8sMmu`, `R8sShare`, `R8sCached`,
 `R8sQuirks`, `R8sReset`, `R8sCores`, `R8sProdId`, `R8sNoGpu`, `UmdDdi`, `R8sJsFlush`, `R8sCoherency`, `R8sMemattrLo/Hi`.
+
+## Smoothness (2026-12-27)
+
+| What | How to turn it on | Where |
+|---|---|---|
+| Zero-copy display (ScanOut): the panel reads the GPU's frames from contiguous slots below 4 GB, no SysMMU | `S:\gpuv.cmd S` | driver |
+| Vsync on the panel's real frame starts (DECON FRAME_COUNT) | on with `S` (`VsyncTe 0` turns it off) | driver |
+| 120 Hz: Windows told the panel's real rate, only if measured >= 100 Hz (`PanelHz`) | `S:\gpuv.cmd R` (implies S) | driver |
+| Temperatures, live clocks, heat safety (90 C: safe clocks, back below 80 C) through ACPM | `S:\gpuv.cmd T` | driver |
+| Faster clocks every boot: memory 2028, A55 1456, A76 1794, GPU 572 MHz | `.\Probe-Wifi.ps1 -Mode boot -Perf -Reboot` | UEFI |
+| M5 big cores 1586 MHz too | add `-PerfM5` | UEFI |
+| GPU at another clock (572, 702 ...) | add `-GpuMhz 702` | UEFI |
+
+Several letters at once: `S:\gpuv.cmd S R T`. Each run clears the others first.
+
+Sources: Jesvi-iOS (MiniIOMobileFramebuffer.cpp: flips, frame counters; redwood_exynos_acpm.c: clock tables,
+thermal steps; its 120 Hz switch is for the S20's S6E3HAB panel, not used here). The S20 FE mainline Linux port
+(bshbsh404/galaxy-s20fe-mainline-linux, GPL-2.0: exynos990-dpu.c "the bootloader's TE runs ~118 Hz", the
+ACPM TMU channel 9 thermal driver, the ACPM MINLOCK limits). The S20 FE shipped with three panels (EA8076,
+EA8079, S6E3FC3): no panel command is sent.
+
+Logs (S:\gpu.cmd): `PanelHz`, `Hz120`, `Wd_VsyncTeHits/Miss`, `Wd_Scan*`, `T_Big/T_Mid/T_Little/T_G3d`,
+`Clk*Khz`, `ThermalSteps`, `ThermalStatus`; the UEFI log has `clocks:` lines and `DPU: panel refresh`.
