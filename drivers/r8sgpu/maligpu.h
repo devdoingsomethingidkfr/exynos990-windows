@@ -22,7 +22,10 @@
 #define EXYNOS_PMU_PAGE_LEN       0x1000u
 #define EXYNOS_PMU_EMB_G3D_STATUS 0x204u
 #define EXYNOS_PMU_G3D_MASK       0x1u
-#define R8S_MALI_G77_MODEL        0x9000u   /* tTRx: arch 9.0.0, product 0 */
+#define R8S_MALI_G77_MODEL        0x9000u   /* tTRx: arch major 9, product major 0 */
+/* kbase GPU_ID2_PRODUCT_MODEL: only arch major (15:12 of the top half) and product major (3:0)
+ * name the model; arch minor/rev vary (the r8s reads GPU_ID 0x90800011: arch rev 8, r0p1). */
+#define R8S_IS_G77(id16)          ((((id16) & 0xF00Fu)) == R8S_MALI_G77_MODEL)
 /* What the UMD is told: Mesa 26.2 has no G77 row, but the G57 (tNAx, 0x9003) is the
  * same Valhall v9 job-manager design (kbase gives both the same feature list). */
 #define R8S_UMD_PROD_ID           0x9003u

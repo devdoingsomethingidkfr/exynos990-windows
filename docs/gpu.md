@@ -1,6 +1,6 @@
 # GPU: Mali-G77 MP11 (r8sgpu)
 
-Status: **built, not tested on the phone yet.**
+Status: **built. The UEFI power-on works (2026-12-26): GPU_ID 0x90800011 (G77 r0p1), 11 shader cores (0x670077).**
 
 ## The pieces
 

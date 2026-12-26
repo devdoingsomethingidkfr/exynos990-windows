@@ -1851,8 +1851,10 @@ GpuOn (
 
   Id = R32 (G3D_GPU);
   GpuDump ();
-  if ((Id >> 16) != 0x9000) {
-    Log (L"GPU: GPU_ID %08x is not a Mali-G77 (expected 9000xxxx)\n", Id);
+  // The model is arch major (31:28) + product major (19:16) only (kbase GPU_ID2_PRODUCT_MODEL):
+  // this phone reads 0x90800011 (arch rev 8, r0p1).
+  if (((Id >> 16) & 0xF00F) != 0x9000) {
+    Log (L"GPU: GPU_ID %08x is not a Mali-G77 (expected 9xx0xxxx)\n", Id);
     return FALSE;
   }
   Log (L"GPU: Mali-G77 r%dp%d ready for Windows\n", (Id >> 12) & 0xF, (Id >> 4) & 0xFF);

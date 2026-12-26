@@ -219,7 +219,7 @@ NTSTATUS MkGpuInit(MK_GPU *Gpu)
 
     MK_LOG(Gpu, L"Step", STEP_ID);
     MK_LOG(Gpu, L"GpuId", MK_RD(Gpu, GPU_ID));
-    if ((MK_RD(Gpu, GPU_ID) >> 16) != R8S_MALI_G77_MODEL)
+    if (!R8S_IS_G77(MK_RD(Gpu, GPU_ID) >> 16))
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
     MK_LOG(Gpu, L"Step", STEP_RESET);

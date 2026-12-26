@@ -781,7 +781,7 @@ static void GpuInfo(MW_ADAPTER *A, MW_ESCAPE_GPU_INFO_DATA *D)
     /* r8s: the G77 is offered to Mesa as a G57 (maligpu.h R8S_UMD_PROD_ID). */
     {
         ULONG pid = MwSetting(A, L"R8sProdId", R8S_UMD_PROD_ID);   /* 0 = the real one */
-        v[0] = (f->Id == R8S_MALI_G77_MODEL && pid != 0) ? pid : f->Id;
+        v[0] = (R8S_IS_G77(f->Id) && pid != 0) ? pid : f->Id;
     }
     v[1] = f->Revision; v[2] = f->ShaderPresent; v[3] = f->TilerPresent;
     if (g_MkOpt.Cores != 0 && (f->ShaderPresent & g_MkOpt.Cores) != 0)
