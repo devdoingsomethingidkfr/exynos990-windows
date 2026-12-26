@@ -17,9 +17,9 @@ PnpLockDown = 1
 r8saudio.sys = 222
 
 [Manufacturer]
-%MfgName% = R8SAUDIO,NTarm64
+%MfgName% = R8SAUDIO,NTarm64.10.0...16299
 
-[R8SAUDIO.NTarm64]
+[R8SAUDIO.NTarm64.10.0...16299]
 %R8SAUDIO.DeviceDesc% = R8SAUDIO_SA, ACPI\RWOA0009
 
 [DestinationDirs]
