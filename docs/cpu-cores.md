@@ -73,3 +73,6 @@ an M5 core is handed over; by then winload has loaded and checked Microsoft's ow
 started it. The handler finds the kernel by the bytes around the first site, checks all five original
 instructions, and only then patches (22621.1 only). The result goes into the volatile variable `R8sK8Patch`.
 `nokpatch` in `\r8s-cores.cfg` turns it off.
+
+**Result (2026-12-26): works.** With the 8-core UEFI and the in-memory patch, Windows starts and shows all
+8 cores (4 × A55, 2 × A76, 2 × M5). Stability under load not tested yet.
