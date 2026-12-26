@@ -131,6 +131,7 @@ typedef struct _DEVICE_CONTEXT {
     UCHAR           CcStat;         /* last seen, 0xFF = not read yet */
     BOOLEAN         UsbcOk;
     ULONG           OtgOn;          /* times the 5 V output was switched on */
+    BOOLEAN         ForceOtg;       /* registry ForceOtg = 1: 5 V out unless a charger/PC is seen */
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetContext)
@@ -719,6 +720,7 @@ static VOID
 UsbcPoll(PDEVICE_CONTEXT Ctx)
 {
     UCHAR st = 0, cc, mode;
+    BOOLEAN src;
 
     if (!Ctx->Found || !ReadByteReg(Ctx, USBC_ADDR, USBC_CC_STATUS0, &st)) {
         return;
@@ -729,8 +731,14 @@ UsbcPoll(PDEVICE_CONTEXT Ctx)
         return;
     }
     Ctx->CcStat = cc;
-    mode = UsbcSetMode(Ctx, (BOOLEAN)(cc == CC_SOURCE));
-    if (cc == CC_SOURCE) {
+    /*
+     * ForceOtg: the USB-C controller never reported a hub (CcStat stayed 0, so no 5 V and the
+     * hub stayed dark), while TWRP powers the same hub. Treat "nothing seen" as an OTG device
+     * too; a charger or PC (CC_SINK) still gets buck + charging.
+     */
+    src = (BOOLEAN)(cc == CC_SOURCE || (Ctx->ForceOtg && cc != CC_SINK));
+    mode = UsbcSetMode(Ctx, src);
+    if (src) {
         Ctx->OtgOn++;
         KeStallExecutionProcessor(100 * 1000);      /* 5 V up before the switch closes */
         UsbcComUsb(Ctx);
@@ -855,8 +863,13 @@ EvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST Translated)
         ULONG fix = 1;
 
         if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DEVICE, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+            ULONG force = 0;
+
             RtlInitUnicodeString(&name, L"UsbcFix");
             (VOID)WdfRegistryQueryULong(key, &name, &fix);
+            RtlInitUnicodeString(&name, L"ForceOtg");
+            (VOID)WdfRegistryQueryULong(key, &name, &force);
+            ctx->ForceOtg = (BOOLEAN)(force != 0);
             WdfRegistryClose(key);
         }
         UsbcSetup(ctx, fix != 0);

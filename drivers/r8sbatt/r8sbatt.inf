@@ -11,7 +11,7 @@ Class       = Battery
 ClassGuid   = {72631e54-78a4-11d0-bcf7-00aa00b7b32a}
 Provider    = %ProviderName%
 CatalogFile = r8sbatt.cat
-DriverVer   = 12/02/2026,1.0.0.0
+DriverVer   = 12/26/2026,1.1.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
