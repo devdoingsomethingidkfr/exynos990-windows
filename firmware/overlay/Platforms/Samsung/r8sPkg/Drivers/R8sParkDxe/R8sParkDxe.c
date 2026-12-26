@@ -102,12 +102,15 @@ STATIC BOOLEAN    mDone;
 STATIC CHAR8      mLog[8192];
 STATIC UINT32     mMask = R8S_PARK_MASK;
 STATIC BOOLEAN    mRealMpidr;               // "real" in r8s-cores.cfg: MADT MPIDRs = what the cores read
+STATIC BOOLEAN    mNoKpatch;                // "nokpatch" in r8s-cores.cfg: no in-memory kernel patch
 STATIC UINT64     mBootIds[ID_COUNT];
 
 STATIC CONST CHAR8  *mIdNames[ID_COUNT] = {
   "MIDR", "REVIDR", "PFR0", "PFR1", "DFR0", "ISAR0", "ISAR1", "MMFR0", "MMFR1", "MMFR2", "CTR", "DCZID", "CLIDR"
 };
 STATIC UINTN      mLogLen;
+
+STATIC VOID ArmK8Patch (VOID);
 
 STATIC
 VOID
@@ -304,6 +307,7 @@ ReadCoresConfig (
 
   Once       = (AsciiStrStr (Buf, "once") != NULL);
   mRealMpidr = (AsciiStrStr (Buf, "real") != NULL);
+  mNoKpatch  = (AsciiStrStr (Buf, "nokpatch") != NULL);
   if (Mask != 0) {
     mMask = Mask & 0xFFFE;
   }
@@ -540,10 +544,124 @@ ParkSecondaries (
   }
 
   ParkLog ("%u core(s) parked, Windows sees %u\n", (UINT32)Parked, (UINT32)(Parked + 1));
+  ArmK8Patch ();
   WriteLogFile (Root);
   if (Root != NULL) {
     Root->Close (Root);
   }
+}
+
+//
+// 8 cores: Windows 11 22621.1's ntoskrnl stops with 0x3E (MULTIPROCESSOR_CONFIGURATION_NOT_SUPPORTED)
+// when the Mongoose M5 cores' features differ from the boot core's. A patched copy on disk can't be used:
+// winload only accepts a kernel signed by Microsoft (test signing covers drivers, not the kernel). So the
+// same five changes as tools/device/Patch-Kernel.ps1 are made in memory instead, at ExitBootServices, when
+// winload has loaded and checked ntoskrnl.exe and before it starts it (as EfiGuard does on PCs). The file
+// on disk stays Microsoft's. Only for that build: the first site is found by its surrounding bytes, the
+// others must hold their original instruction at the same distance, or nothing is changed.
+//
+typedef struct {
+  UINT32  Rva;
+  UINT32  Old, New;           // little-endian instruction words
+} K8_SITE;
+
+STATIC CONST K8_SITE  mK8Sites[5] = {
+  { 0xA41D8C, 0x54FFFF40, 0x17FFFFFA },   // INIT:   pointer authentication summary, b.eq -> b
+  { 0x99EBA8, 0x54000AA1, 0xD503201F },   // PAGELK: feature word compare, b.ne -> nop
+  { 0x99EBB8, 0x54000A21, 0xD503201F },
+  { 0x99EBCC, 0x54000981, 0xD503201F },   //         AArch32 EL0
+  { 0x99D728, 0x540000A0, 0x14000005 },   //         CTR line sizes, b.eq -> b
+};
+// 16 bytes before the first site, the site, 4 after (unique in 22621.1's ntoskrnl.exe).
+STATIC CONST UINT8  mK8Pattern[24] = {
+  0xc0, 0x03, 0x5f, 0xd6, 0xc8, 0x16, 0x00, 0xb0, 0x08, 0x79, 0x69, 0x39, 0xdf, 0x01, 0x08, 0x6b,
+  0x40, 0xff, 0xff, 0x54, 0x01, 0x7c, 0x40, 0xd3
+};
+
+STATIC EFI_EVENT  mK8Event;
+STATIC VOID       *mK8Map;
+STATIC UINTN      mK8MapSize;
+STATIC CHAR8      mK8Result[160];
+
+STATIC
+VOID
+EFIAPI
+OnExitBootServicesK8 (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  UINTN                  Size = mK8MapSize, Key, DescSize, n, i;
+  UINT32                 DescVer, Done = 0;
+  EFI_MEMORY_DESCRIPTOR  *D;
+  UINT8                  *P, *End;
+  UINTN                  Base = 0;
+
+  if ((mK8Map == NULL) || EFI_ERROR (gBS->GetMemoryMap (&Size, mK8Map, &Key, &DescSize, &DescVer))) {
+    AsciiSPrint (mK8Result, sizeof (mK8Result), "no memory map");
+    goto Out;
+  }
+  for (n = 0; (n < Size / DescSize) && (Base == 0); n++) {
+    D = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)mK8Map + n * DescSize);
+    if ((D->Type != EfiLoaderCode) && (D->Type != EfiLoaderData)) {
+      continue;
+    }
+    P   = (UINT8 *)(UINTN)D->PhysicalStart;
+    End = P + EFI_PAGES_TO_SIZE (D->NumberOfPages) - sizeof (mK8Pattern);
+    for ( ; P <= End; P += 4) {
+      if ((*(UINT32 *)P == 0xd65f03c0) && (CompareMem (P, mK8Pattern, sizeof (mK8Pattern)) == 0)) {
+        Base = (UINTN)P + 16 - mK8Sites[0].Rva;
+        for (i = 0; i < 5; i++) {
+          if (*(volatile UINT32 *)(Base + mK8Sites[i].Rva) != mK8Sites[i].Old) {
+            Base = 0;               // not this one (or another build)
+            break;
+          }
+        }
+        if (Base != 0) {
+          break;
+        }
+      }
+    }
+  }
+  if (Base == 0) {
+    AsciiSPrint (mK8Result, sizeof (mK8Result), "kernel 22621.1 not found in memory: not patched");
+    goto Out;
+  }
+  for (i = 0; i < 5; i++) {
+    *(volatile UINT32 *)(Base + mK8Sites[i].Rva) = mK8Sites[i].New;
+    WriteBackDataCacheRange ((VOID *)(Base + mK8Sites[i].Rva), 4);
+    InvalidateInstructionCacheRange ((VOID *)(Base + mK8Sites[i].Rva), 4);
+    Done++;
+  }
+  AsciiSPrint (mK8Result, sizeof (mK8Result), "kernel at 0x%lx (MZ %a): %u sites patched", (UINT64)Base,
+               (*(UINT16 *)Base == 0x5A4D) ? "yes" : "no", Done);
+Out:
+  gRT->SetVariable (L"R8sK8Patch", &gR8sParkVarGuid, EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
+         AsciiStrLen (mK8Result), mK8Result);
+}
+
+STATIC
+VOID
+ArmK8Patch (
+  VOID
+  )
+{
+  if ((mMask & 0xC0) == 0) {
+    return;                         // no M5 core handed over: Windows accepts the cores as they are
+  }
+  if (mNoKpatch) {
+    ParkLog ("8 cores: in-memory kernel patch off (nokpatch)\n");
+    return;
+  }
+  mK8MapSize = 256 * 1024;
+  mK8Map     = AllocatePool (mK8MapSize);
+  if ((mK8Map == NULL) ||
+      EFI_ERROR (gBS->CreateEvent (EVT_SIGNAL_EXIT_BOOT_SERVICES, TPL_NOTIFY, OnExitBootServicesK8, NULL, &mK8Event)))
+  {
+    ParkLog ("8 cores: could not arm the in-memory kernel patch\n");
+    return;
+  }
+  ParkLog ("8 cores: in-memory kernel patch armed (ntoskrnl 22621.1, 5 sites, at ExitBootServices)\n");
 }
 
 STATIC

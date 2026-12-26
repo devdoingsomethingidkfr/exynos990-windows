@@ -59,3 +59,17 @@ Samsung's firmware above it, so the M5 cores stay unused: Windows gets 6 cores.
 - `Mu-<device>-8cores.img`: the 8-core experiment (all 8 cores handed to Windows).
   `Update-Phone.ps1 -EightCores`. Windows still stops with 0x3E on it: the M5 cores'
   ID registers differ. Making it boot needs Windows' processor feature check patched.
+
+## Patched kernel on disk: refused (2026-12-26)
+
+`Patch-Kernel.ps1` + `S:\k8on.cmd` (the five 0x3E checks patched, test-signed `ntkrnl8.exe`): Windows doesn't
+start at all, even on the 6-core UEFI ("Preparing Automatic Repair"). winload only loads a kernel signed by
+Microsoft; test signing covers drivers, not the kernel. `K8Off.ps1` undoes it.
+
+## In-memory patch (since 2026-12-26)
+
+The 8-core UEFI now makes the same five changes in memory: R8sParkDxe arms an ExitBootServices handler when
+an M5 core is handed over; by then winload has loaded and checked Microsoft's own ntoskrnl.exe and not yet
+started it. The handler finds the kernel by the bytes around the first site, checks all five original
+instructions, and only then patches (22621.1 only). The result goes into the volatile variable `R8sK8Patch`.
+`nokpatch` in `\r8s-cores.cfg` turns it off.
