@@ -265,6 +265,14 @@ UsbHostOnExitBootServices (
   MmioWrite32 (Base + 0xC12C, 0x0CA368C8);                       // GUCTL
   MmioWrite32 (Base + DWC3_GUSB2PHYCFG (0), 0x00102540);         // 8-bit UTMI, TRDTIM 9, SUSPHY, ENBLSLPM
   MmioWrite32 (Base + DWC3_GUSB3PIPECTL (0), 0x09021003);
+  //
+  // GFLADJ (not in that dump): with the 8-bit fix the first hub enumerated, but nothing behind
+  // it did: its status-change endpoint is a periodic transfer, scheduled on the controller's
+  // frame timer. The reference clock is 20 MHz (REFCLKPER 50 ns), so the frame timer needs
+  // 240MHZ_DECR = 240 / 20 = 12 with REFCLK_LPM_SEL and FLADJ 0 (Samsung's adj-sof-accuracy,
+  // Linux dwc3_ref_clk_period), plus the DT's frame-length-adjustment 0x20 (SDBND_SEL).
+  //
+  MmioWrite32 (Base + 0xC630, (12U << 24) | BIT23 | BIT7 | 0x20);   // GFLADJ = 0x0C8000A0
   gBS->Stall (100);
 
 #if R8S_USB2_ONLY

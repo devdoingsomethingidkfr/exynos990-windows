@@ -778,6 +778,8 @@ DumpUsb(PDEVICE_CONTEXT Ctx)
         SetValue(Ctx, L"UsbGctl", READ_REGISTER_ULONG((volatile ULONG *)(xhci + 0xC110)));
         SetValue(Ctx, L"UsbGuctl", READ_REGISTER_ULONG((volatile ULONG *)(xhci + 0xC12C)));
         SetValue(Ctx, L"UsbGusb2phycfg", READ_REGISTER_ULONG((volatile ULONG *)(xhci + 0xC200)));
+        SetValue(Ctx, L"UsbGfladj", READ_REGISTER_ULONG((volatile ULONG *)(xhci + 0xC630)));
+        SetValue(Ctx, L"UsbGuctl1", READ_REGISTER_ULONG((volatile ULONG *)(xhci + 0xC11C)));
         caplen = READ_REGISTER_ULONG((volatile ULONG *)xhci) & 0xFF;
         ports = (READ_REGISTER_ULONG((volatile ULONG *)(xhci + 4)) >> 24) & 0xFF;
         SetValue(Ctx, L"UsbPorts", ports);
