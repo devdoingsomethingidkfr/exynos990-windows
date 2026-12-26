@@ -434,7 +434,7 @@ static ULONG64 MaliPte(const DXGK_PTE *P, BOOLEAN Leaf)
         return pa | MK_PTE_TABLE;
     pa |= MK_PTE_PAGE;
     if (P->ReadOnly)
-        pa |= MK_PTE_RDONLY;
+        pa = MkPteReadOnly(pa);
     if (P->NoExecute)
         pa |= MK_PTE_XN;
     return pa;

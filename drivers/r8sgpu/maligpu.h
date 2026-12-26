@@ -159,19 +159,34 @@
 #define MK_EXEC_WINDOW          0x1000000ULL            /* the PC is 24 bits */
 
 /* Mali LPAE page table entries. */
-/* Valhall walks AArch64 4 KB stage-1 tables only (kbase: mmu_mode_aarch64; panfrost
- * ARM_64_LPAE_S1). A leaf: page | ATTRINDX 1 (write-back, MAIR 0xff) | AP unprivileged |
- * inner shareable | access flag | not global. Read-only sets AP[2] (bit 7). */
+/* Page-table format and attributes are chosen at start from the registry
+ * (r8s variants, MkR8sConfigure). Default: Valhall's AArch64 4 KB stage-1
+ * format (kbase mmu_mode_aarch64; panfrost ARM_64_LPAE_S1): a leaf is
+ * page | ATTRINDX 1 (write-back) | AP unprivileged | inner shareable | AF | nG. */
+typedef struct _MK_R8S_OPTS {
+    ULONG Mmu;          /* R8sMmu: 0 AArch64, 1 legacy Mali LPAE (the G71 driver's format) */
+    ULONG Share;        /* R8sShare: 0 inner, 1 outer, 2 not shareable */
+    ULONG Cached;       /* R8sCached: 1 write-back (ATTRINDX 1), 0 non-cacheable (ATTRINDX 0) */
+    ULONG Quirks;       /* R8sQuirks: bit 0 SC_VAR_ALGORITHM, 1 IDVS group size, 2 L2 AID limits off */
+    ULONG Reset;        /* R8sReset: 1 soft (hard if soft times out), 0 none, 2 hard */
+    ULONG Coherency;    /* R8sCoherency: GPU_COHERENCY_ENABLE value, 31 = none */
+    ULONG Cores;        /* R8sCores: shader core mask to power/use, 0 = every core present */
+    ULONG JsFlush;      /* R8sJsFlush: 1 clean+invalidate caches at job start and end, 0 none */
+    ULONG64 Memattr;    /* R8sMemattrLo/Hi: AS_MEMATTR override, 0 = computed */
+} MK_R8S_OPTS;
+extern MK_R8S_OPTS g_MkOpt;
+extern ULONG64 g_MkPtePage, g_MkPteXn;
+void MkR8sConfigure(void);              /* after g_MkOpt is filled: compute PTE bits */
+ULONG64 MkPteReadOnly(ULONG64 Pte);
 #define MK_PTE_TABLE            0x3ULL
-#define MK_PTE_PAGE             0xF47ULL
-#define MK_PTE_RDONLY           (1ULL << 7)
-#define MK_PTE_XN               (3ULL << 53)
-/* AS_TRANSCFG: ADRMODE_AARCH64_4K, INA_BITS(55 - 48), PTW_MEMATTR_WB, PTW_RA (as panfrost
- * for a GPU with HW_FEATURE_AARCH64_MMU, not coherent). */
-#define MK_TRANSCFG             (6ULL | (7ULL << 6) | (2ULL << 24) | (1ULL << 30))
-/* AS_MEMATTR from the io-pgtable MAIR (idx 0 0x44 non-cacheable, idx 1 0xff write-back)
- * through panthor's mair_to_memattr(), not coherent: idx 1 0x8F, the rest 0x4C. */
-#define MK_MEMATTR              0x4C4C4C4C4C4C8F4CULL
+#define MK_PTE_PAGE             g_MkPtePage
+#define MK_PTE_XN               g_MkPteXn
+/* AS_MEMATTR (AArch64) from the io-pgtable MAIR (idx 0 0x44 non-cacheable, idx 1 0xff
+ * write-back) through panthor's mair_to_memattr(), not coherent: idx 1 0x8F, the rest 0x4C. */
+#define MK_MEMATTR_AARCH64      0x4C4C4C4C4C4C8F4CULL
+#define MK_MEMATTR_LEGACY       0x0000000000888d88ULL
+/* AS_TRANSCFG: ADRMODE_AARCH64_4K, INA_BITS(55 - 48), PTW_MEMATTR_WB, PTW_RA. */
+#define MK_TRANSCFG_AARCH64     (6ULL | (7ULL << 6) | (2ULL << 24) | (1ULL << 30))
 /* tTRx quirks (kbase r38p1 mali_kbase_pm_driver.c / mali_kbase_l2_mmu_config.c). */
 #define SC_VAR_ALGORITHM        (1u << 29)          /* TTRX_2968_TTRX_3162 */
 #define JM_IDVS_GROUP_SIZE      (0xFu << 16)        /* IDVS_GROUP_SIZE feature, default 0xF */

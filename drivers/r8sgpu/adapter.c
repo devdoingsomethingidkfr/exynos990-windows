@@ -456,7 +456,25 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
 
     /* The GPU is optional to starting: without it the adapter still
      * displays, and submissions complete without running. */
-    st = MapGpu(a);
+    /* r8s variants (docs/gpu.md): DWORDs in the device's Device Parameters key. */
+    g_MkOpt.Mmu = MwSetting(a, L"R8sMmu", 0);
+    g_MkOpt.Share = MwSetting(a, L"R8sShare", 0);
+    g_MkOpt.Cached = MwSetting(a, L"R8sCached", 1);
+    g_MkOpt.Quirks = MwSetting(a, L"R8sQuirks", 7);
+    g_MkOpt.Reset = MwSetting(a, L"R8sReset", 1);
+    g_MkOpt.Coherency = MwSetting(a, L"R8sCoherency", GPU_COHERENCY_NONE);
+    g_MkOpt.Cores = MwSetting(a, L"R8sCores", 0);
+    g_MkOpt.JsFlush = MwSetting(a, L"R8sJsFlush", 1);
+    g_MkOpt.Memattr = MwSetting(a, L"R8sMemattrLo", 0) | ((ULONG64)MwSetting(a, L"R8sMemattrHi", 0) << 32);
+    MkR8sConfigure();
+    MwLog(a, L"R8sVariant", g_MkOpt.Mmu | g_MkOpt.Share << 4 | g_MkOpt.Cached << 8 | g_MkOpt.Quirks << 12 |
+                            g_MkOpt.Reset << 16 | g_MkOpt.JsFlush << 20);
+
+    if (MwSetting(a, L"R8sNoGpu", 0)) {
+        st = STATUS_DEVICE_DISABLED;                 /* display only: the GPU is not touched */
+    } else {
+        st = MapGpu(a);
+    }
     if (NT_SUCCESS(st))
         st = MkMmuInit(&a->Gpu);
     if (NT_SUCCESS(st))
@@ -761,7 +779,13 @@ static void GpuInfo(MW_ADAPTER *A, MW_ESCAPE_GPU_INFO_DATA *D)
 
     /* Indices are DRM_PANFROST_PARAM_*, as malikm's GET_PARAM. */
     /* r8s: the G77 is offered to Mesa as a G57 (maligpu.h R8S_UMD_PROD_ID). */
-    v[0] = (f->Id == R8S_MALI_G77_MODEL) ? R8S_UMD_PROD_ID : f->Id; v[1] = f->Revision; v[2] = f->ShaderPresent; v[3] = f->TilerPresent;
+    {
+        ULONG pid = MwSetting(A, L"R8sProdId", R8S_UMD_PROD_ID);   /* 0 = the real one */
+        v[0] = (f->Id == R8S_MALI_G77_MODEL && pid != 0) ? pid : f->Id;
+    }
+    v[1] = f->Revision; v[2] = f->ShaderPresent; v[3] = f->TilerPresent;
+    if (g_MkOpt.Cores != 0 && (f->ShaderPresent & g_MkOpt.Cores) != 0)
+        v[2] &= g_MkOpt.Cores;                   /* R8sCores: the UMD sizes for the cores in use */
     v[4] = f->L2Present; v[5] = f->StackPresent; v[6] = f->AsPresent; v[7] = f->JsPresent;
     v[8] = f->L2Features; v[9] = f->CoreFeatures; v[10] = f->TilerFeatures; v[11] = f->MemFeatures;
     v[12] = f->MmuFeatures; v[13] = f->ThreadFeatures; v[14] = f->MaxThreads;

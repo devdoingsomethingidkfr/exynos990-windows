@@ -652,6 +652,7 @@ extern UINT64  R8sHvc (UINT64 Function, UINT64 A1, UINT64 A2, UINT64 A3, UINT64 
 // S2MPU instance the grants go to: index in the DT's s2mpu instance-names (hsi0 23 = USB,
 // hsi1 24 = PCIe) | VID << 16.
 STATIC UINT64  mS2mpuId = S2MPU_HSI1;
+STATIC UINT64  mS2mpuFid = HVC_S2MPU_GRANT;
 
 // Grant [Base, Base + Size) granule by granule. Returns the number refused; *First = first answer.
 STATIC
@@ -667,7 +668,7 @@ S2mpuGrant (
 
   *First = 0;
   for (At = Base & ~(S2MPU_GRANULE - 1); At < Base + Size; At += S2MPU_GRANULE) {
-    Ret = R8sHvc (HVC_S2MPU_GRANT, mS2mpuId, At, S2MPU_GRANULE, S2MPU_RW);
+    Ret = R8sHvc (mS2mpuFid, mS2mpuId, At, S2MPU_GRANULE, S2MPU_RW);
     if (Ret != 0) {
       if (Refused++ == 0) {
         *First = Ret;
@@ -1608,6 +1609,20 @@ SndPowerClocks (
   return TRUE;
 }
 
+// S2mpuGrantRam with another HVC function id (the GPU variants), then back to the Wi-Fi one.
+STATIC
+VOID
+S2mpuGrantRamFid (
+  IN UINT64        Fid,
+  IN UINT64        Id,
+  IN CONST CHAR16  *Block
+  )
+{
+  mS2mpuFid = Fid;
+  S2mpuGrantRam (Id, Block);
+  mS2mpuFid = HVC_S2MPU_GRANT;
+}
+
 // ---------------------------------------------------------------- GPU (Mali-G77 MP11)
 
 //
@@ -1629,6 +1644,19 @@ SndPowerClocks (
 #define ACPM_DVFS_CH_ID      0
 
 STATIC ACPM_CH  mDvfsCh;
+
+//
+// Variants, as extra words in the mode (Probe-Wifi.ps1 -Gpu -GpuOpts low,bus,...):
+//   gpulow     156 MHz instead of 260 (lowest DVFS level)     gpumid   572 MHz
+//   gpunodvfs  no ACPM call at all (clock left at the PLL's reset rate)
+//   gpunoprep  skip the PLL / mux steps before the power-on (PMU only)
+//   gpubus     also switch the G3D bus and switch muxes (CMU_G3D +0x610, +0x620) to their PLLs
+//   gpugates   force CMU_G3D's clock gates on (manual mode) instead of automatic gating
+//   gpus2mpu   grant all RAM to the GPU's four S2MPU instances (g3d0..3, DT indices 30..33)
+//   gpus2mpuw  the same with the Wi-Fi HVC (0xC6000101) instead of the generic one (0xC6000100)
+//
+STATIC CONST CHAR8  *mGpuMode = "";
+#define GPU_OPT(w)  (AsciiStrStr (mGpuMode, (w)) != NULL)
 
 // The DVFS channel's table entry (found by id). Only the table and the queue indices are read.
 STATIC
@@ -1719,7 +1747,7 @@ GpuOn (
   IN BOOLEAN  Ipc
   )
 {
-  UINT32      Cmd[4], i, Id;
+  UINT32      Cmd[4], i, Id, Khz;
   UINT64      Ret;
   EFI_STATUS  Status;
 
@@ -1733,12 +1761,18 @@ GpuOn (
        R32 (PMU_BASE + G3D_PMU_CFG), R32 (PMU_BASE + G3D_PMU_STAT), R32 (PMU_BASE + G3D_PMU_OUT),
        R32 (G3D_CMU_TOP + 0x100), R32 (G3D_CMU_TOP + 0x104), R32 (G3D_CMU + 0x600));
 
+  Log (L"GPU: options '%a'; G3D_BUS_USER %08x G3D_SWITCH_USER %08x; GPU gate %08x; TOP G3D_BUS gate %08x G3D_SWITCH gate %08x div %08x\n",
+       mGpuMode, R32 (G3D_CMU + 0x610), R32 (G3D_CMU + 0x620), R32 (G3D_CMU + 0x2010),
+       R32 (G3D_CMU_TOP + 0x2000), R32 (G3D_CMU_TOP + 0x2074), R32 (G3D_CMU_TOP + 0x1868));
+
   if (R32 (PMU_BASE + G3D_PMU_STAT) & 1) {
     Log (L"GPU: domain already on\n");
   } else {
-    W32 (G3D_CMU_TOP + 0x104, 0x30000003);                        // PLL_CON1_PLL_G3D
-    SET32 (G3D_CMU_TOP + 0x100, BIT4);                            // PLL_CON0_PLL_G3D
-    SET32 (G3D_CMU + 0x600, BIT4);                                // PLL_CON0_MUX_CLKCMU_EMBEDDED_G3D_USER
+    if (!GPU_OPT ("gpunoprep")) {
+      W32 (G3D_CMU_TOP + 0x104, 0x30000003);                      // PLL_CON1_PLL_G3D
+      SET32 (G3D_CMU_TOP + 0x100, BIT4);                          // PLL_CON0_PLL_G3D
+      SET32 (G3D_CMU + 0x600, BIT4);                              // PLL_CON0_MUX_CLKCMU_EMBEDDED_G3D_USER
+    }
     W32 (PMU_BASE + (G3D_PMU_OUT | PMU_ATOMIC_SET), 0x2);         // EMBEDDED_G3D_OUT |= 2
     gBS->Stall (0x118);
     SET32 (PMU_BASE + G3D_PMU_CFG, BIT0);                         // EMBEDDED_G3D_CONFIGURATION
@@ -1756,6 +1790,21 @@ GpuOn (
     Log (L"GPU: domain on after %d polls\n", i);
   }
 
+  if (GPU_OPT ("gpubus")) {
+    SET32 (G3D_CMU + 0x610, BIT4);                                // PLL_CON0_MUX_CLKCMU_G3D_BUS_USER
+    SET32 (G3D_CMU + 0x620, BIT4);                                // PLL_CON0_MUX_CLKCMU_G3D_SWITCH_USER
+    Log (L"GPU: bus muxes now %08x %08x\n", R32 (G3D_CMU + 0x610), R32 (G3D_CMU + 0x620));
+  }
+  if (GPU_OPT ("gpugates")) {
+    // CLK_CON_GAT_*: bit 21 MANUAL, bit 20 CG_VALUE (on). CMU_G3D's gates 0x200c..0x2050.
+    for (i = 0x200C; i <= 0x2050; i += 4) {
+      SET32 (G3D_CMU + i, BIT21 | BIT20);
+    }
+    SET32 (G3D_CMU_TOP + 0x2000, BIT21 | BIT20);                  // CLKCMU_G3D_BUS
+    SET32 (G3D_CMU_TOP + 0x2074, BIT21 | BIT20);                  // CLKCMU_G3D_SWITCH
+    Log (L"GPU: gates forced on (GPU gate %08x)\n", R32 (G3D_CMU + 0x2010));
+  }
+
   // DTZPC restore: without it the GPU's registers are secure-only and a read is an SError.
   Ret = R8sSmc (0x82000410ULL, 1, G3D_NEED_SMC, 2);
   Log (L"GPU: DTZPC restore SMC answers %lx\n", Ret);
@@ -1765,13 +1814,16 @@ GpuOn (
   }
 
   // Clock and voltage: ACPM DVFS.
-  if (Ipc && AcpmOpenDvfs ()) {
+  Khz = GPU_OPT ("gpulow") ? 156000 : GPU_OPT ("gpumid") ? 572000 : G3D_START_KHZ;
+  if (GPU_OPT ("gpunodvfs")) {
+    Log (L"GPU: gpunodvfs - no ACPM call\n");
+  } else if (Ipc && AcpmOpenDvfs ()) {
     Cmd[0] = G3D_DVFS_IDX; Cmd[1] = 0; Cmd[2] = 1 /* FREQ_GET */; Cmd[3] = 0;
     Status = AcpmDvfs (Cmd);
     Log (L"GPU: ACPM FREQ_GET ... %r  %08x %d %x %x\n", Status, Cmd[0], Cmd[1], Cmd[2], Cmd[3]);
-    Cmd[0] = G3D_DVFS_IDX; Cmd[1] = G3D_START_KHZ; Cmd[2] = 0 /* FREQ_REQ */; Cmd[3] = 0;
+    Cmd[0] = G3D_DVFS_IDX; Cmd[1] = Khz; Cmd[2] = 0 /* FREQ_REQ */; Cmd[3] = 0;
     Status = AcpmDvfs (Cmd);
-    Log (L"GPU: ACPM FREQ_REQ %d kHz ... %r  %08x %d %x %x\n", G3D_START_KHZ, Status, Cmd[0], Cmd[1], Cmd[2], Cmd[3]);
+    Log (L"GPU: ACPM FREQ_REQ %d kHz ... %r  %08x %d %x %x\n", Khz, Status, Cmd[0], Cmd[1], Cmd[2], Cmd[3]);
     gBS->Stall (2000);
     Cmd[0] = G3D_DVFS_IDX; Cmd[1] = 0; Cmd[2] = 1; Cmd[3] = 0;
     Status = AcpmDvfs (Cmd);
@@ -1780,6 +1832,19 @@ GpuOn (
     Log (L"GPU: no ACPM DVFS: clock left at the PLL's reset rate\n");
   }
   Log (L"GPU: PLL_G3D CON0 %08x CON1 %08x\n", R32 (G3D_CMU_TOP + 0x100), R32 (G3D_CMU_TOP + 0x104));
+
+  if (GPU_OPT ("gpus2mpu")) {
+    UINT64  Fid = GPU_OPT ("gpus2mpuw") ? HVC_S2MPU_GRANT : (HVC_S2MPU_GRANT - 1);
+    UINT64  Probe;
+    for (i = 30; i <= 33; i++) {
+      // One granule first: if the hypervisor refuses this instance, skip the rest of it.
+      Probe = R8sHvc (Fid, i, 0x80000000ULL, S2MPU_GRANULE, S2MPU_RW);
+      Log (L"GPU: S2MPU g3d%d (index %d) HVC %lx: first granule answers %lx\n", i - 30, i, Fid, Probe);
+      if (Probe == 0) {
+        S2mpuGrantRamFid (Fid, i, L"GPU");
+      }
+    }
+  }
 
   Id = R32 (G3D_GPU);
   GpuDump ();
@@ -1961,7 +2026,7 @@ R8sProbeMain (
   IN EFI_SYSTEM_TABLE  *SystemTable
   )
 {
-  CHAR8       Mode[32];
+  CHAR8       Mode[128];
   BOOLEAN     Ipc, Wifi;
   UINT8       Ctrl = 0, Out = 0, Id = 0;
   EFI_STATUS  Status;
@@ -2023,7 +2088,8 @@ R8sProbeMain (
   if (AsciiStrStr (Mode, "gpu") != NULL) {
     // "gputest" (once) or "... gpu" in the boot mode: G3D domain on and left on for Windows' r8sgpu.
     Log (L"--- GPU power for Windows ---\n");
-    mGpuOk = GpuOn (Ipc);
+    mGpuMode = Mode;
+    mGpuOk   = GpuOn (Ipc);
     Log (L"GPU: %a\n", mGpuOk ? "ready" : "FAILED");
     if (mQuiet) {
       Print (L"GPU: %a\n", mGpuOk ? "ready" : "failed");

@@ -12,6 +12,9 @@
     -Mode gputest  once: the GPU's power domain on, its clock set through ACPM, the
                  Mali-G77's ID registers logged. Windows then boots with the GPU on.
     -Mode boot -Gpu  the normal every-boot mode plus the GPU power-on (needed by r8sgpu.sys).
+    -GpuOpts a,b     GPU power-on variants, e.g. -GpuOpts low,bus : low (156 MHz), mid (572 MHz),
+                 nodvfs (no ACPM), noprep (PMU only), bus (bus muxes), gates (clock gates forced
+                 on), s2mpu / s2mpuw (grant RAM to the GPU's S2MPUs). Works with -Mode gputest too.
     -Mode wifi   also switches the Wi-Fi chip's 0.95 V supply on (through ACPM), raises
                  WLAN_EN, brings up PCIe channel 0 and reads the chip's PCI IDs.
 
@@ -25,6 +28,7 @@
 param(
     [ValidateSet("acpm", "wifi", "boot", "usbtest", "sndtest", "gputest")][string]$Mode = "acpm",
     [switch]$Gpu,       # with -Mode boot: also power the GPU on every boot (for r8sgpu.sys)
+    [ValidateSet("low", "mid", "nodvfs", "noprep", "bus", "gates", "s2mpu", "s2mpuw")][string[]]$GpuOpts = @(),  # GPU power-on variants (docs/gpu.md)
     [switch]$Off,       # remove the cfg (stops "boot" mode)
     [string]$Probe = "",
     [switch]$Reboot
@@ -101,7 +105,8 @@ try {
     Remove-Item $nshLocal -ErrorAction SilentlyContinue
 
     $cfgLocal = Join-Path $env:TEMP "r8s-probe.cfg"
-    $text = if ($Mode -eq "boot") { if ($Gpu) { "wifi boot gpu" } else { "wifi boot" } } else { $Mode }
+    $text = if ($Mode -eq "boot") { if ($Gpu -or $GpuOpts) { "wifi boot gpu" } else { "wifi boot" } } else { $Mode }
+    foreach ($o in $GpuOpts) { $text += " gpu$o" }
     [IO.File]::WriteAllText($cfgLocal, $text, [Text.Encoding]::ASCII)
     Invoke-Adb push $cfgLocal /tmp/esp/r8s-probe.cfg | Out-Null
     Remove-Item $cfgLocal

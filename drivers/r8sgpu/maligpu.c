@@ -67,8 +67,44 @@ static void ReadFeatures(MK_GPU *Gpu)
         f->NrCoreGroups++;
 }
 
+MK_R8S_OPTS g_MkOpt = { 0, 0, 1, 7, 1, GPU_COHERENCY_NONE, 0, 1, 0 };
+ULONG64 g_MkPtePage = 0xF47ULL, g_MkPteXn = 3ULL << 53;
+
+void MkR8sConfigure(void)
+{
+    ULONG64 attr = g_MkOpt.Cached ? 1 : 0;
+    if (g_MkOpt.Mmu == 1) {
+        /* Mali LPAE: block 1 | ATTRINDX | read 0x40 | write 0x80 | shareability 9:8. */
+        ULONG64 sh = g_MkOpt.Share == 0 ? 0x300 : g_MkOpt.Share == 1 ? 0x200 : 0;
+        g_MkPtePage = 0x1 | (attr << 2) | 0x40 | 0x80 | sh;
+        g_MkPteXn = 1ULL << 54;
+    } else {
+        ULONG64 sh = g_MkOpt.Share == 0 ? 0x300 : g_MkOpt.Share == 1 ? 0x200 : 0;
+        g_MkPtePage = 0x3 | (attr << 2) | 0x40 | sh | 0x400 | 0x800;
+        g_MkPteXn = 3ULL << 53;
+    }
+}
+
+ULONG64 MkPteReadOnly(ULONG64 Pte)
+{
+    return g_MkOpt.Mmu == 1 ? (Pte & ~0x80ULL) : (Pte | (1ULL << 7));
+}
+
+static ULONG64 CoreMask(const MK_GPU *Gpu)
+{
+    ULONG64 m = Gpu->F.ShaderPresent;
+    if (g_MkOpt.Cores != 0 && (m & g_MkOpt.Cores) != 0)
+        m &= g_MkOpt.Cores;
+    return m;
+}
+
 static BOOLEAN SoftReset(MK_GPU *Gpu)
 {
+    if (g_MkOpt.Reset == 0) {
+        MK_WR(Gpu, GPU_INT_CLEAR, 0xffffffff);
+        MK_WR(Gpu, GPU_INT_MASK, GPU_IRQ_FAULT | GPU_IRQ_MULTIPLE_FAULT);
+        return TRUE;
+    }
     /* Let an L2 power transition settle before resetting (was TMIX_8463 on the G71). */
     for (ULONG retry = 0; retry < 1000; retry++) {
         if ((MK_RD(Gpu, L2_PWRTRANS_LO) | MK_RD(Gpu, L2_PWRTRANS_HI)) == 0)
@@ -78,7 +114,7 @@ static BOOLEAN SoftReset(MK_GPU *Gpu)
 
     MK_WR(Gpu, GPU_INT_MASK, 0);
     MK_WR(Gpu, GPU_INT_CLEAR, GPU_IRQ_RESET_COMPLETED);
-    MK_WR(Gpu, GPU_CMD, GPU_CMD_SOFT_RESET);
+    MK_WR(Gpu, GPU_CMD, g_MkOpt.Reset == 2 ? GPU_CMD_HARD_RESET : GPU_CMD_SOFT_RESET);
     if (!Poll(Gpu, GPU_INT_RAWSTAT, GPU_IRQ_RESET_COMPLETED, GPU_IRQ_RESET_COMPLETED, 10000)) {
         MK_WR(Gpu, GPU_CMD, GPU_CMD_HARD_RESET);
         if (!Poll(Gpu, GPU_INT_RAWSTAT, GPU_IRQ_RESET_COMPLETED, GPU_IRQ_RESET_COMPLETED, 10000))
@@ -100,20 +136,30 @@ static BOOLEAN GpuPowerOn(MK_GPU *Gpu)
     MK_LOG(Gpu, L"JmConfigBefore", MK_RD(Gpu, GPU_JM_CONFIG));
 
     /* Exynos 990 mali@18500000 is not coherent (no dma-coherent in the DT): COHERENCY_NONE = 31. */
-    MK_WR(Gpu, GPU_COHERENCY_ENABLE, GPU_COHERENCY_NONE);
+    MK_WR(Gpu, GPU_COHERENCY_ENABLE, g_MkOpt.Coherency);
 
     /* Mali-G77 (tTRx) quirks, as kbase r38p1 applies them for every revision. */
-    MK_WR(Gpu, GPU_SHADER_CONFIG, MK_RD(Gpu, GPU_SHADER_CONFIG) | SC_VAR_ALGORITHM);
-    MK_WR(Gpu, GPU_JM_CONFIG, (MK_RD(Gpu, GPU_JM_CONFIG) & ~(0x3Fu << 16)) | JM_IDVS_GROUP_SIZE);
-    MK_WR(Gpu, GPU_L2_MMU_CONFIG, MK_RD(Gpu, GPU_L2_MMU_CONFIG) & ~L2_MMU_TTRX_AID_MASK);
-    UNREFERENCED_PARAMETER(f);
+    if (g_MkOpt.Quirks & 1)
+        MK_WR(Gpu, GPU_SHADER_CONFIG, MK_RD(Gpu, GPU_SHADER_CONFIG) | SC_VAR_ALGORITHM);
+    if (g_MkOpt.Quirks & 2)
+        MK_WR(Gpu, GPU_JM_CONFIG, (MK_RD(Gpu, GPU_JM_CONFIG) & ~(0x3Fu << 16)) | JM_IDVS_GROUP_SIZE);
+    if (g_MkOpt.Quirks & 4)
+        MK_WR(Gpu, GPU_L2_MMU_CONFIG, MK_RD(Gpu, GPU_L2_MMU_CONFIG) & ~L2_MMU_TTRX_AID_MASK);
+    MK_LOG(Gpu, L"CoherencyEnableAfter", MK_RD(Gpu, GPU_COHERENCY_ENABLE));
+    MK_LOG(Gpu, L"ShaderConfigAfter", MK_RD(Gpu, GPU_SHADER_CONFIG));
+    MK_LOG(Gpu, L"JmConfigAfter", MK_RD(Gpu, GPU_JM_CONFIG));
+    MK_LOG(Gpu, L"L2MmuConfigAfter", MK_RD(Gpu, GPU_L2_MMU_CONFIG));
 
     MK_WR(Gpu, L2_PWRON_LO, (ULONG)f->L2Present);
-    if (!Poll(Gpu, L2_READY_LO, 0xffffffff, (ULONG)f->L2Present, 20000))
+    if (!Poll(Gpu, L2_READY_LO, 0xffffffff, (ULONG)f->L2Present, 20000)) {
+        MK_LOG(Gpu, L"FailL2Ready", MK_RD(Gpu, L2_READY_LO));
         return FALSE;
-    MK_WR(Gpu, SHADER_PWRON_LO, (ULONG)f->ShaderPresent);
-    if (!Poll(Gpu, SHADER_READY_LO, 0xffffffff, (ULONG)f->ShaderPresent, 20000))
+    }
+    MK_WR(Gpu, SHADER_PWRON_LO, (ULONG)CoreMask(Gpu));
+    if (!Poll(Gpu, SHADER_READY_LO, 0xffffffff, (ULONG)CoreMask(Gpu), 20000)) {
+        MK_LOG(Gpu, L"FailShaderReady", MK_RD(Gpu, SHADER_READY_LO));
         return FALSE;
+    }
     MK_WR(Gpu, TILER_PWRON_LO, (ULONG)f->TilerPresent);
     return Poll(Gpu, TILER_READY_LO, 0xffffffff, (ULONG)f->TilerPresent, 1000);
 }
@@ -131,12 +177,21 @@ static BOOLEAN AsEnable(MK_GPU *Gpu)
     MK_WR(Gpu, MMU_INT_CLEAR, 0xffffffff);
     MK_WR(Gpu, MMU_INT_MASK, 0xffffffff);
     /* AArch64 4 KB tables (Valhall has no legacy Mali LPAE mode): TTBR = the L0 table. */
-    MK_WR(Gpu, AS0 + AS_TRANSTAB_LO, (ULONG)Gpu->L0Pa);
-    MK_WR(Gpu, AS0 + AS_TRANSTAB_HI, (ULONG)(Gpu->L0Pa >> 32));
-    MK_WR(Gpu, AS0 + AS_MEMATTR_LO, (ULONG)MK_MEMATTR);
-    MK_WR(Gpu, AS0 + AS_MEMATTR_HI, (ULONG)(MK_MEMATTR >> 32));
-    MK_WR(Gpu, AS0 + AS_TRANSCFG_LO, (ULONG)MK_TRANSCFG);
-    MK_WR(Gpu, AS0 + AS_TRANSCFG_HI, (ULONG)(MK_TRANSCFG >> 32));
+    /* Legacy (R8sMmu 1): Mali LPAE, TRANSTAB | 7 (table, read-inner), TRANSCFG 0. */
+    {
+        BOOLEAN legacy = g_MkOpt.Mmu == 1;
+        ULONG64 tt = legacy ? (Gpu->L0Pa | 0x7) : Gpu->L0Pa;
+        ULONG64 ma = g_MkOpt.Memattr ? g_MkOpt.Memattr : legacy ? MK_MEMATTR_LEGACY : MK_MEMATTR_AARCH64;
+        ULONG64 tc = legacy ? 0 : MK_TRANSCFG_AARCH64;
+        MK_WR(Gpu, AS0 + AS_TRANSTAB_LO, (ULONG)tt);
+        MK_WR(Gpu, AS0 + AS_TRANSTAB_HI, (ULONG)(tt >> 32));
+        MK_WR(Gpu, AS0 + AS_MEMATTR_LO, (ULONG)ma);
+        MK_WR(Gpu, AS0 + AS_MEMATTR_HI, (ULONG)(ma >> 32));
+        MK_WR(Gpu, AS0 + AS_TRANSCFG_LO, (ULONG)tc);
+        MK_WR(Gpu, AS0 + AS_TRANSCFG_HI, (ULONG)(tc >> 32));
+        MK_LOG(Gpu, L"MmuFormat", g_MkOpt.Mmu);
+        MK_LOG(Gpu, L"PtePageLo", (ULONG)g_MkPtePage);
+    }
     MK_WR(Gpu, AS0 + AS_COMMAND, AS_COMMAND_UPDATE);
     return AsWaitReady(Gpu);
 }
@@ -381,13 +436,13 @@ void MkMmuUnmapPages(MK_GPU *Gpu, ULONG64 Va, ULONG Pages)
 void MkJobStart(MK_GPU *Gpu, ULONG Slot, ULONG64 Jc, BOOLEAN ChainFlag)
 {
     ULONG cfg = 0 /* AS0 */ | JS_CONFIG_THREAD_PRI(8) |
-                JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE |
+                (g_MkOpt.JsFlush ? (JS_CONFIG_START_FLUSH_CLEAN_INVALIDATE | JS_CONFIG_END_FLUSH_CLEAN_INVALIDATE) : 0) |
                 (ChainFlag ? JS_CONFIG_JOB_CHAIN_FLAG : 0);
 
     MK_WR(Gpu, JS_SLOT(Slot) + JS_HEAD_NEXT_LO, (ULONG)Jc);
     MK_WR(Gpu, JS_SLOT(Slot) + JS_HEAD_NEXT_HI, (ULONG)(Jc >> 32));
-    MK_WR(Gpu, JS_SLOT(Slot) + JS_AFFINITY_NEXT_LO, (ULONG)Gpu->F.ShaderPresent);
-    MK_WR(Gpu, JS_SLOT(Slot) + JS_AFFINITY_NEXT_HI, (ULONG)(Gpu->F.ShaderPresent >> 32));
+    MK_WR(Gpu, JS_SLOT(Slot) + JS_AFFINITY_NEXT_LO, (ULONG)CoreMask(Gpu));
+    MK_WR(Gpu, JS_SLOT(Slot) + JS_AFFINITY_NEXT_HI, (ULONG)(CoreMask(Gpu) >> 32));
     MK_WR(Gpu, JS_SLOT(Slot) + JS_CONFIG_NEXT, cfg);
     MkStoreBarrier();
     MK_WR(Gpu, JS_SLOT(Slot) + JS_COMMAND_NEXT, JS_COMMAND_START);
