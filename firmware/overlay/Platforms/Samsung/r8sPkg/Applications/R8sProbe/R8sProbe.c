@@ -1189,7 +1189,10 @@ UsbS2mpuTest (
     return;
   }
   Buf = (Buf + S2MPU_GRANULE - 1) & ~(S2MPU_GRANULE - 1);       // 64 KB aligned, inside the 128 KB
-  for (Vid = 0; Vid <= 2; Vid++) {
+  Log (L"usbtest: PCIe (HSI1, instance 24) VID 1 first, for comparison ...\n");
+  Log (L"usbtest:   answer %lx\n", R8sHvc (HVC_S2MPU_GRANT, S2MPU_HSI1, Buf, S2MPU_GRANULE, S2MPU_RW));
+  // VID 0 hung on the first call (2026-12-26): PCIe's VID 1 and VID 2 only.
+  for (Vid = 1; Vid <= 2; Vid++) {
     Log (L"usbtest: HSI0 (instance 23) VID %lu, one granule at %lx ...\n", Vid, Buf);
     Ret = R8sHvc (HVC_S2MPU_GRANT, (Vid << 16) | 23, Buf, S2MPU_GRANULE, S2MPU_RW);
     Log (L"usbtest:   answer %lx\n", Ret);
@@ -1197,8 +1200,6 @@ UsbS2mpuTest (
       Good = Vid;
     }
   }
-  Log (L"usbtest: PCIe (HSI1, instance 24) VID 1 for comparison ...\n");
-  Log (L"usbtest:   answer %lx\n", R8sHvc (HVC_S2MPU_GRANT, S2MPU_HSI1, Buf, S2MPU_GRANULE, S2MPU_RW));
   if (Good == 0xFF) {
     Log (L"usbtest: no VID accepted for HSI0\n");
     return;
