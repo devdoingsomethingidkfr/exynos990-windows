@@ -350,3 +350,9 @@ GFLADJ for the 20 MHz reference clock (240MHZ_DECR 12, REFCLK_LPM_SEL; without i
 enumerated but nothing behind it, its status-change endpoint being periodic). Power: hubs
 aren't seen by the MAX77705 CC logic, so r8sbatt's ForceOtg (S:\otgon.cmd) supplies 5 V
 whenever no charger/PC is attached. USB 3 SuperSpeed is held off (PIPE3 PHY in reset).
+
+**Speakers work (2026-12-26, tested on the phone):** r8saudio (WaveRT on Microsoft's
+SimpleAudioSample) plays through ABOX RDMA3 -> UAIF2 -> both CS35L41, the sequence from
+Jesvi-iOS's S20+ driver, first proven by R8sProbe's sndtest. The UEFI ("wifi boot") switches
+LDO4S on, powers pd-aud (with EL3's DTZPC restore) and sets CMU_AUD; the driver does ABOX and
+the amplifiers. Capped 24 dB under the amplifiers' full level (no Cirrus protection firmware).
