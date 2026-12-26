@@ -6,7 +6,7 @@ Signature   = "$Windows NT$"
 Class       = MEDIA
 ClassGUID   = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
-DriverVer   = 12/26/2026,0.2.0.0
+DriverVer   = 12/26/2026,0.3.0.0
 CatalogFile = r8saudio.cat
 PnpLockDown = 1
 
@@ -50,7 +50,10 @@ AddReg = R8SAUDIO.I.TopologySpeaker.AddReg
 HKR,,CLSID,,%Proxy.CLSID%
 HKR,,FriendlyName,,%R8SAUDIO.TopologySpeaker.szPname%
 HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
-HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+; r8saudio: no event-driven (pull) mode: its buffer-done events were timed by the CPU clock while
+; ABOX plays by its own, so the two drifted apart and the sound broke up after a while. Polling the
+; DMA position follows ABOX exactly.
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x0
 
 [R8SAUDIO_SA.NT]
 Include   = ks.inf, wdmaudio.inf
