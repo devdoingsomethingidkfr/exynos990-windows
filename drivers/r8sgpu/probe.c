@@ -675,6 +675,10 @@ static void WatchdogTick(MW_WATCHDOG *W, ULONG Seconds)
         PutDword(key, L"Wd_WhyNotMapped", A->WhyNotMapped);
         PutDword(key, L"Wd_WhyRotated", A->WhyRotated);
         PutDword(key, L"Wd_ScanLastRefusedWH", (A->ScanLastW << 16) | (A->ScanLastH & 0xFFFF));
+        PutDword(key, L"Wd_ScanLastPitch", A->ScanLastPitch);
+        PutDword(key, L"Wd_ScanLastFormat", A->ScanLastFormat);
+        PutDword(key, L"Wd_ScanLastPages", A->ScanLastPages);
+        PutDword(key, L"Wd_ScanLastWhy", A->ScanLastWhy);
         // Keep the most recent active interval for offline inspection.
         if (W->SampleTime == 0) {
             PutDword(key, L"Wd_ScanSampleMs", 0);

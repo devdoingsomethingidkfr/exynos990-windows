@@ -580,6 +580,7 @@ struct _MW_ADAPTER {
     BOOLEAN ScanSetting, ScanResume;
     ULONG ScanAutoOff;
     ULONG ScanLastW, ScanLastH, ScanLastPitch;
+    ULONG ScanLastFormat, ScanLastPages, ScanLastWhy, ScanCurPitch;   /* r8s */
     /* Which way each flip went (MwSetVidPnSourceAddress): scanned out there,
      * or left to the copy, and why (MwScanWhy). */
     ULONG FlipsScanned, WhyScanOff, WhyNotMapped, WhyRotated, WhyInvisible;

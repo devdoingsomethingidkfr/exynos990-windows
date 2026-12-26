@@ -144,6 +144,9 @@ NTSTATUS MwEscapeVdecCall(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc)
 #define DECON_UPDATE         0x060u
 #define DECON_UPDATE_WINDOW5 (0x80000000u | (1u << 5))
 #define SCAN_POOL_SLOTS      4u
+#define SCAN_MAX_PITCH       4608u      /* 1152 pixels: the runtime pads rows */
+#define DMA_SRC_SIZE         0x010u     /* height << 16 | source width in pixels (the stride) */
+#define SCAN_GOP_SRC_SIZE    0x09600438u
 
 static PFN_NUMBER *ScanPfn;     /* one slot's pages, filled under the MMU lock */
 
@@ -221,6 +224,16 @@ static BOOLEAN ScanSetBase(MW_ADAPTER *A, ULONG Address, BOOLEAN Wait)
     return ScanRead(A->ScanDma, DMA_SHADOW_BASE) == Address;
 }
 
+/* The IDMA's source width (its stride, in pixels) for a surface of Pitch bytes; shadowed like
+ * the base, so it lands with the same update. */
+static void ScanSetPitch(MW_ADAPTER *A, ULONG Pitch)
+{
+    if (Pitch == A->ScanCurPitch)
+        return;
+    ScanWrite(A->ScanDma, DMA_SRC_SIZE, (A->Fb.Height << 16) | (Pitch / 4));
+    A->ScanCurPitch = Pitch;
+}
+
 static ULONG ScanSlotOf(MW_ADAPTER *A, ULONG Address)
 {
     return (ULONG)((Address - A->ScanTablesPa.LowPart) / A->ScanSlotBytes);
@@ -239,6 +252,7 @@ static void ScanShowGop(MW_ADAPTER *A)
 {
     if (!A->ScanPaging)
         return;
+    ScanSetPitch(A, A->Fb.Pitch);
     if (ScanSetBase(A, SCAN_GOP, KeGetCurrentIrql() <= APC_LEVEL)) {
         ScanRecordRetirement(A);
         A->ScanShowing = FALSE;
@@ -297,7 +311,7 @@ void MwScanStart(MW_ADAPTER *A)
         goto fail;
 
     state = 4;
-    A->ScanSlotBytes = (ULONG)ROUND_TO_PAGES(A->FbSize);
+    A->ScanSlotBytes = (ULONG)ROUND_TO_PAGES((SIZE_T)SCAN_MAX_PITCH * A->Fb.Height);
     ScanPfn = (PFN_NUMBER *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
                                             (A->ScanSlotBytes >> PAGE_SHIFT) * sizeof(PFN_NUMBER), MW_TAG);
     if (ScanPfn == NULL)
@@ -322,6 +336,7 @@ void MwScanStart(MW_ADAPTER *A)
     KeMemoryBarrier();
     MwLog(A, L"ScanPoolPa", A->ScanTablesPa.LowPart);
     MwLog(A, L"ScanPoolSlots", A->ScanSlotCount);
+    A->ScanCurPitch = A->Fb.Pitch;
     A->ScanPaging = TRUE;       /* "scan-out active": the display may be pointed at a slot */
     A->ScanOn = 1;
     A->ScanReady = TRUE;
@@ -449,6 +464,7 @@ BOOLEAN MwScanFlip(MW_ADAPTER *A, struct _MW_ALLOCATION *P)
         if (address != A->ScanCurrentIova)
             ScanRecordRetirement(A);
         A->ScanCurrentIova = address;
+        ScanSetPitch(A, P->Pitch);
         shown = ScanSetBase(A, address, FALSE);
         A->ScanShowing = TRUE;
         P->ScanLastUse = KeQueryInterruptTime();
@@ -491,23 +507,40 @@ void MwScanMap(MW_ADAPTER *A, struct _MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG P
     UNREFERENCED_PARAMETER(Pfn);
     if (!A->ScanReady || (P->Flags & MW_ALLOC_PRIMARY) == 0)
         return;
-    if (P->Width != A->Fb.Width || P->Height != A->Fb.Height ||
-        P->Pitch != A->Fb.Pitch || Pages < BYTES_TO_PAGES(A->FbSize) ||
-        (P->Format != D3DDDIFMT_A8R8G8B8 && P->Format != D3DDDIFMT_X8R8G8B8) ||
-        P->Mdl == NULL || MmGetMdlByteOffset(P->Mdl) != 0) {
+    /* Why a primary is refused, as bits (Wd_ScanLastWhy): 1 size, 2 pitch, 4 pages, 8 format,
+     * 16 no MDL or an MDL offset, 32 no CPU view, 64 the Mali MMU refused the slot. A pitch from
+     * 4320 to SCAN_MAX_PITCH is taken (rows padded by the runtime): the IDMA's source width is
+     * set to it per flip (ScanSetPitch). */
+    ULONG why = 0, bytes = P->Pitch * P->Height;
+    if (P->Width != A->Fb.Width || P->Height != A->Fb.Height)
+        why |= 1;
+    if (P->Pitch < A->Fb.Pitch || P->Pitch > SCAN_MAX_PITCH || (P->Pitch & 3) != 0)
+        why |= 2;
+    if (why == 0 && Pages < BYTES_TO_PAGES(bytes))
+        why |= 4;
+    if (P->Format != D3DDDIFMT_A8R8G8B8 && P->Format != D3DDDIFMT_X8R8G8B8)
+        why |= 8;
+    if (P->Mdl == NULL || MmGetMdlByteOffset(P->Mdl) != 0)
+        why |= 16;
+    PUCHAR src = NULL;
+    if (why == 0) {
+        src = (PUCHAR)MmGetSystemAddressForMdlSafe(P->Mdl, NormalPagePriority | MdlMappingNoExecute);
+        if (src == NULL)
+            why |= 32;
+    }
+    if (why != 0) {
         A->ScanLastW = P->Width;
         A->ScanLastH = P->Height;
         A->ScanLastPitch = P->Pitch;
-        A->ScanMismatch++;
-        return;
-    }
-    PUCHAR src = (PUCHAR)MmGetSystemAddressForMdlSafe(P->Mdl, NormalPagePriority | MdlMappingNoExecute);
-    if (src == NULL) {
+        A->ScanLastFormat = (ULONG)P->Format;
+        A->ScanLastPages = Pages;
+        A->ScanLastWhy = why;
         A->ScanMismatch++;
         return;
     }
     src += (SIZE_T)P->MdlPage << PAGE_SHIFT;
-    ULONG slotPages = A->ScanSlotBytes >> PAGE_SHIFT;
+    /* only the allocation's own pages: the rest of the GPU VA range is someone else's */
+    ULONG slotPages = BYTES_TO_PAGES(bytes);
 
     ScanLock(A);
     if (!A->ScanReady || P->ScanIova != 0)
@@ -521,7 +554,7 @@ void MwScanMap(MW_ADAPTER *A, struct _MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG P
     PUCHAR va = (PUCHAR)A->ScanTables + (SIZE_T)slot * A->ScanSlotBytes;
     ULONG64 pa = (ULONG64)A->ScanTablesPa.QuadPart + (ULONG64)slot * A->ScanSlotBytes;
     /* The picture so far (VidMm may have filled it), then the GPU's view moves to the slot. */
-    RtlCopyMemory(va, src, A->FbSize);
+    RtlCopyMemory(va, src, bytes);
     KeMemoryBarrier();
     for (ULONG i = 0; i < slotPages; i++)
         ScanPfn[i] = (PFN_NUMBER)((pa >> PAGE_SHIFT) + i);
@@ -530,6 +563,7 @@ void MwScanMap(MW_ADAPTER *A, struct _MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG P
         /* back to VidMm's pages */
         (void)MkMmuMapPages(&A->Gpu, P->GpuVa, Pfn, slotPages, (P->Flags & MW_ALLOC_NOEXEC) != 0);
         (void)MwFlushMmu(A, P->GpuVa, slotPages, FALSE);
+        A->ScanLastWhy = 64;
         A->ScanMismatch++;
         goto done;
     }
@@ -567,10 +601,11 @@ static void ScanLeave(MW_ADAPTER *A, struct _MW_ALLOCATION *P, BOOLEAN CopyBack)
         PUCHAR dst = (PUCHAR)MmGetSystemAddressForMdlSafe(P->Mdl, NormalPagePriority | MdlMappingNoExecute);
         if (dst != NULL) {
             dst += (SIZE_T)P->MdlPage << PAGE_SHIFT;
-            RtlCopyMemory(dst, P->ScanVa, A->FbSize);
-            MwDcCleanInvalidate(dst, A->FbSize);
+            SIZE_T bytes = (SIZE_T)P->Pitch * P->Height;
+            RtlCopyMemory(dst, P->ScanVa, bytes);
+            MwDcCleanInvalidate(dst, bytes);
             PPFN_NUMBER pfn = MmGetMdlPfnArray(P->Mdl) + P->MdlPage;
-            ULONG pages = A->ScanSlotBytes >> PAGE_SHIFT;
+            ULONG pages = (ULONG)BYTES_TO_PAGES(bytes);
             if (pages > P->MdlPages)
                 pages = P->MdlPages;
             (void)MkMmuMapPages(&A->Gpu, P->GpuVa, pfn, pages, (P->Flags & MW_ALLOC_NOEXEC) != 0);
