@@ -1,0 +1,17 @@
+## @file
+#  r8s-woa: PmicDxe's PMIC list without the x1s HSI2C PMICs (they time out on the S20 FE).
+##
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = PmicLib
+  FILE_GUID                      = 7F2C4A19-3D8E-4B65-A0C1-95E6D8B2F347
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = PmicLib|DXE_DRIVER
+
+[Sources]
+  Pmic.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  SamsungPkg/SamsungPkg.dec

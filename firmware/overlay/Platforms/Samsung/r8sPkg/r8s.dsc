@@ -72,6 +72,11 @@
   #
   KeypadDeviceLib|r8sPkg/Library/KeypadDeviceLib/KeypadDeviceLib.inf
 
+  #
+  # r8s-woa: PmicDxe's PMIC list without x1s's HSI2C PMICs (timed out on the S20 FE)
+  #
+  PmicLib|r8sPkg/Library/PmicLib/PmicLib.inf
+
 [Components]
   #
   # ACPI Tables (r8s-woa: enabled, S5E9830 tables shared with x1s)
