@@ -471,7 +471,7 @@ static NTSTATUS APIENTRY MwStartDevice(IN_CONST_PVOID Context, IN_PDXGK_START_IN
                             g_MkOpt.Reset << 16 | g_MkOpt.JsFlush << 20);
 
     if (MwSetting(a, L"R8sNoGpu", 0)) {
-        st = STATUS_DEVICE_DISABLED;                 /* display only: the GPU is not touched */
+        st = STATUS_NOT_SUPPORTED;                   /* display only: the GPU is not touched */
     } else {
         st = MapGpu(a);
     }

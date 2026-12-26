@@ -3,6 +3,8 @@ rem r8s-woa: GPU (r8sgpu, Mali-G77) state for Pull-Logs (S:\r8s-gpu.txt). Run as
 if not exist S:\EFI mountvol S: /S
 set O=S:\r8s-gpu.txt
 echo === GPU0 device (ACPI\RWOA000A) === > %O%
+if exist S:\r8s-gpuvariant.txt (set /p GV=<S:\r8s-gpuvariant.txt) else (set GV=A)
+echo variant: %GV% >> %O%
 pnputil /enum-devices /instanceid "ACPI\RWOA000A\0" /drivers >> %O% 2>&1
 echo === display adapters === >> %O%
 powershell -NoProfile -Command "Get-PnpDevice -Class Display | Format-List FriendlyName,InstanceId,Status,Problem,ProblemDescription" >> %O% 2>&1
