@@ -1506,30 +1506,23 @@ STATIC VOID AmpDown (UINT8 Addr)
   AmpWrite (Addr, 0x40, 0x33);
 }
 
+
+// Steps 1-3 of the sound test, also run on every "wifi boot" so Windows' r8saudio finds the audio block powered and
+// clocked (pd-aud's DTZPC restore is an SMC and LDO4S needs ACPM: neither is easy from a Windows driver).
 STATIC
-VOID
-SndTest (
+BOOLEAN
+SndPowerClocks (
   IN BOOLEAN  Ipc
   )
 {
-  STATIC CONST INT16    Tone[48] = {
-    0, 428, 848, 1254, 1638, 1995, 2317, 2600, 2838, 3028, 3165, 3249, 3277, 3249, 3165, 3028, 2838, 2600, 2317, 1995, 1638,
-    1254, 848, 428, 0, -428, -848, -1254, -1638, -1995, -2317, -2600, -2838, -3028, -3165, -3249, -3277, -3249, -3165, -3028,
-    -2838, -2600, -2317, -1995, -1639, -1254, -848, -428,
-  };
-  EFI_PHYSICAL_ADDRESS  Buf = 0xFFFFFFFF;
-  INT16                 *Pcm;
-  UINT32                i, Con3, St, Pos[6], Vol;
+  UINT32                i, Con3;
   UINT8                 Ldo = 0;
   UINT64                Ret;
-  BOOLEAN               Top, Bot;
-  CONST UINT32          Below = 24 * 8;                              // 24 dB under the amplifiers' full level
 
-  Log (L"--- sound test ---\n");
   if (!MapIo (SND_CMU, 0x4000, L"CMU_AUD") || !MapIo (SND_ABOX, 0x3000, L"ABOX") || !MapIo (SND_MMU, 0x9000, L"ABOX SysMMU") ||
       !MapIo (SND_PERIC0, 0x1000, L"PERIC0 pinctrl"))
   {
-    return;
+    return FALSE;
   }
 
   // 1. the amplifiers' VA (1.8 V): sub-PMIC S2MPS22 LDO4S, CTRL 0x2D, enable 7:6
@@ -1552,7 +1545,7 @@ SndTest (
     W32 (PMU_BASE + SND_PMU_AUD_CFG, R32 (PMU_BASE + SND_PMU_AUD_CFG) | 1);
     if (!SndWait (PMU_BASE + SND_PMU_AUD_STATUS, 1, 1, 10000)) {
       Log (L"pd-aud does not power on\n");
-      return;
+      return FALSE;
     }
   }
   Log (L"DTZPC restore SMC ...\n");
@@ -1580,7 +1573,7 @@ SndTest (
       W32 (SND_CMU + 0x10C, Con3 | (181U << 16) | (4U << 8) | BIT4 | BIT31);
       if (!SndWait (SND_CMU + 0x10C, BIT29, BIT29, 10000)) {
         Log (L"PLL_AUD0 does not lock\n");
-        return;
+        return FALSE;
       }
       W32 (SND_CMU + 0x100, R32 (SND_CMU + 0x100) | BIT4);
       SndWait (SND_CMU + 0x100, BIT7, 0, 1000);
@@ -1608,6 +1601,31 @@ SndTest (
   W32 (SND_CMU + 0x1014, R32 (SND_CMU + 0x1014) & ~0x3U);           // UAIF2 from AUDIF
   SndWait (SND_CMU + 0x1014, BIT16, 0, 1000);
   Log (L"CMU_AUD set: CON3 %x BUS %x AUDIF %x\n", R32 (SND_CMU + 0x10C), R32 (SND_CMU + 0x1804), R32 (SND_CMU + 0x1800));
+
+  return TRUE;
+}
+
+STATIC
+VOID
+SndTest (
+  IN BOOLEAN  Ipc
+  )
+{
+  STATIC CONST INT16    Tone[48] = {
+    0, 428, 848, 1254, 1638, 1995, 2317, 2600, 2838, 3028, 3165, 3249, 3277, 3249, 3165, 3028, 2838, 2600, 2317, 1995, 1638,
+    1254, 848, 428, 0, -428, -848, -1254, -1638, -1995, -2317, -2600, -2838, -3028, -3165, -3249, -3277, -3249, -3165, -3028,
+    -2838, -2600, -2317, -1995, -1639, -1254, -848, -428,
+  };
+  EFI_PHYSICAL_ADDRESS  Buf = 0xFFFFFFFF;
+  INT16                 *Pcm;
+  UINT32                i, St, Pos[6], Vol;
+  BOOLEAN               Top, Bot;
+  CONST UINT32          Below = 24 * 8;                              // 24 dB under the amplifiers' full level
+
+  Log (L"--- sound test ---\n");
+  if (!SndPowerClocks (Ipc)) {
+    return;
+  }
 
   // 4. the DMA ring (below 4 GB, ABOX's SysMMU off so it is read by physical address)
   if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, EFI_SIZE_TO_PAGES (SND_RING_BYTES), &Buf))) {
@@ -1815,6 +1833,11 @@ R8sProbeMain (
   if (AsciiStrStr (Mode, "sndtest") != NULL) {
     SndTest (Ipc);
     goto Done;
+  }
+  if (mBootMode) {
+    // Every boot: the audio block powered and clocked for Windows' r8saudio (it does ABOX and the amplifiers).
+    Log (L"--- sound power/clocks for Windows ---\n");
+    Log (L"sound: %a\n", SndPowerClocks (Ipc) ? "ready" : "FAILED");
   }
 
   if (!Wifi) {

@@ -155,6 +155,21 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "SAMSUN", "S5E9830 ", 4)
         }
 
         //
+        // r8s-woa: the loudspeakers (ABOX 0x18C50000 + two Cirrus CS35L41 on bit-banged I2C),
+        // driven by r8saudio.sys. R8sProbe ("wifi boot") powers pd-aud and sets CMU_AUD first.
+        //
+        Device (AUD0)
+        {
+            Name (_HID, "RWOA0009")
+            Name (_UID, 0)
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+            Name (_CRS, ResourceTemplate ()
+            {
+                Memory32Fixed (ReadWrite, 0x18C50000, 0x00003000)
+            })
+        }
+
+        //
         // r8s-woa: Exynos PCIe channel 0 (QCA6390 Wi-Fi) diagnostic bus parent.
         // The one-shot UEFI probe configures iATU CFG0 before Windows starts; r8spcie
         // reads this aperture and reports a child only when 17CB:1101 is present.
