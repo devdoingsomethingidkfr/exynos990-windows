@@ -170,6 +170,17 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "SAMSUN", "S5E9830 ", 4)
         }
 
         //
+        // r8s-woa: the cameras, for r8scam.sys. Stage 1 (test picture) needs no resources; the MIPI
+        // receiver (CSIS) and the sensors' I2C buses come in later stages (docs/camera.md).
+        //
+        Device (CAM0)
+        {
+            Name (_HID, "RWOA000B")
+            Name (_UID, 0)
+            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+        }
+
+        //
         // r8s-woa: Mali-G77 MP11 (mali@18500000), for r8sgpu.sys. The UEFI powers the G3D domain
         // (R8sProbe "gpu"); _STA reads EMBEDDED_G3D_STATUS (PMU+0x2204 bit 0) so the device only
         // exists when that worked: a register access with the domain off is an SError. With no

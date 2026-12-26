@@ -11,6 +11,8 @@
                  supply's PMIC registers, read through ACPM. Nothing is switched on.
     -Mode gputest  once: the GPU's power domain on, its clock set through ACPM, the
                  Mali-G77's ID registers logged. Windows then boots with the GPU on.
+    -Mode camtest  once: power each camera, give it its clock, read its ID over I2C (logged).
+                 -CamOpts 0..3 (one camera), nomclk, vset, slow, keep, scan (docs/camera.md).
     -Mode boot -Gpu  the normal every-boot mode plus the GPU power-on (needed by r8sgpu.sys).
     -GpuOpts a,b     GPU power-on variants, e.g. -GpuOpts low,bus : low (156 MHz), mid (572 MHz),
                  nodvfs (no ACPM), noprep (PMU only), bus (bus muxes), gates (clock gates forced
@@ -26,8 +28,9 @@
   this was added; this script adds the lines to an older one).
 #>
 param(
-    [ValidateSet("acpm", "wifi", "boot", "usbtest", "sndtest", "gputest")][string]$Mode = "acpm",
+    [ValidateSet("acpm", "wifi", "boot", "usbtest", "sndtest", "gputest", "camtest")][string]$Mode = "acpm",
     [switch]$Gpu,       # with -Mode boot: also power the GPU on every boot (for r8sgpu.sys)
+    [ValidateSet("0", "1", "2", "3", "nomclk", "vset", "slow", "keep", "scan")][string[]]$CamOpts = @(),  # camtest variants (docs/camera.md)
     [ValidateSet("low", "mid", "nodvfs", "noprep", "bus", "gates", "s2mpu", "s2mpuw")][string[]]$GpuOpts = @(),  # GPU power-on variants (docs/gpu.md)
     [switch]$Off,       # remove the cfg (stops "boot" mode)
     [string]$Probe = "",
@@ -107,6 +110,7 @@ try {
     $cfgLocal = Join-Path $env:TEMP "r8s-probe.cfg"
     $text = if ($Mode -eq "boot") { if ($Gpu -or $GpuOpts) { "wifi boot gpu" } else { "wifi boot" } } else { $Mode }
     foreach ($o in $GpuOpts) { $text += " gpu$o" }
+    foreach ($o in $CamOpts) { $text += " cam$o" }
     [IO.File]::WriteAllText($cfgLocal, $text, [Text.Encoding]::ASCII)
     Invoke-Adb push $cfgLocal /tmp/esp/r8s-probe.cfg | Out-Null
     Remove-Item $cfgLocal

@@ -1264,19 +1264,22 @@ STATIC VOID SndDiv (UINT32 Off, UINT32 Mask, UINT32 Val)
 }
 
 // ---- bit-banged I2C on gpp4-2 (SCL) / gpp4-3 (SDA): a line is let go (input, the pull-up raises it) or pulled low
-#define I2C_SCL  2
-#define I2C_SDA  3
+#define I2C_SCL  mI2cScl
+#define I2C_SDA  mI2cSda
+// The bus the bit-banged I2C runs on: the amps' gpp4-2/3 unless the camera test switches it.
+STATIC UINTN   mI2cBank  = SND_GPP4;
+STATIC UINT32  mI2cScl   = 2, mI2cSda = 3, mI2cDelay = 5;
 STATIC VOID I2cLine (UINT32 Pin, BOOLEAN High)
 {
   if (High) {
-    W32 (SND_GPP4, R32 (SND_GPP4) & ~(0xFU << (Pin * 4)));                               // input
+    W32 (mI2cBank, R32 (mI2cBank) & ~(0xFU << (Pin * 4)));                               // input
   } else {
-    W32 (SND_GPP4 + 4, R32 (SND_GPP4 + 4) & ~(1U << Pin));
-    W32 (SND_GPP4, (R32 (SND_GPP4) & ~(0xFU << (Pin * 4))) | (1U << (Pin * 4)));         // output low
+    W32 (mI2cBank + 4, R32 (mI2cBank + 4) & ~(1U << Pin));
+    W32 (mI2cBank, (R32 (mI2cBank) & ~(0xFU << (Pin * 4))) | (1U << (Pin * 4)));         // output low
   }
-  gBS->Stall (5);
+  gBS->Stall (mI2cDelay);
 }
-STATIC BOOLEAN I2cSda (VOID) { return (R32 (SND_GPP4 + 4) >> I2C_SDA) & 1; }
+STATIC BOOLEAN I2cSda (VOID) { return (R32 (mI2cBank + 4) >> I2C_SDA) & 1; }
 STATIC VOID I2cStart (VOID) { I2cLine (I2C_SDA, TRUE); I2cLine (I2C_SCL, TRUE); I2cLine (I2C_SDA, FALSE); I2cLine (I2C_SCL, FALSE); }
 STATIC VOID I2cStop (VOID) { I2cLine (I2C_SDA, FALSE); I2cLine (I2C_SCL, TRUE); I2cLine (I2C_SDA, TRUE); }
 STATIC BOOLEAN I2cByte (UINT8 B)       // TRUE = acknowledged
@@ -1856,6 +1859,278 @@ GpuOn (
   return TRUE;
 }
 
+// ---------------------------------------------------------------- cameras (first step: can we talk to them?)
+
+//
+// "camtest": power each camera like Samsung's sensor-module power_seq (scenario_normal_on, live DT), give it
+// its master clock, take it out of reset and read its ID registers over I2C (bit-banged on the HSI2C pins).
+// Nothing is streamed: this only shows whether the sensors answer. Rails, GPIOs and clocks from the live DT
+// and Samsung's kernel (s2mps19_regulator.c, pinctrl-exynos-arm64.c exynos9830 banks, cmucal-sfr.c CIS_CLKn).
+//   2LD (main, 12 MP)   I2C ch2 hsi2c@10580000 gpp0-6/7  0x10, MCLK 0 gpc0-0, reset gpm22
+//   IMX616 (front)      I2C ch1 hsi2c@10560000 gpp0-2/3  0x1A, MCLK 1 gpc0-1, reset gpm11
+//   HI847 (tele)        I2C ch0 hsi2c@10550000 gpp0-0/1  0x21, MCLK 2 gpc0-2, reset gpm32
+//   3L6 (ultra-wide)    I2C ch5 hsi2c@15D70000 gpm14/15  0x2D, MCLK 3 gpc0-3, reset gpm33
+// Variants (extra words): cam0..cam3 one sensor only; camnomclk; camvset (set an LDO's voltage when it is not
+// what the DT says - otherwise that rail is left off); camslow (20 us I2C bit time); camkeep (leave them on);
+// camscan (also list every address that answers on that bus).
+//
+#define CAM_ALIVE        0x15850000      // gpa1 +0x20
+#define CAM_CMGP         0x15C30000      // gpm<n>: 1-pin banks, gpm11 +0x160 ... gpm33 +0x420
+#define CAM_PERIC0       0x10430000      // gpp0 +0x00, gpp2 +0x40
+#define CAM_PERIC1       0x10730000      // gpp5 +0x00, gpc0 +0xA0, gpg1 +0xC0
+#define CAM_CMU_TOP      0x1A330000      // CIS_CLKn: mux +0x1018+4n, div +0x1814+4n, gate +0x201C+4n
+#define CAM_GPM(n)       (CAM_CMGP + 0x20 * (n))
+#define CAM_OPT(w)       (AsciiStrStr (mCamMode, (w)) != NULL)
+
+STATIC CONST CHAR8  *mCamMode = "";
+
+typedef struct { UINT8 Reg; UINT8 Sel; CONST CHAR16 *Name; } CAM_LDO;     // S2MPS19 LDOxM: CTRL reg, VSEL for the DT voltage
+typedef struct { UINTN Bank; UINT8 Pin; } CAM_PIN;
+typedef struct {
+  CONST CHAR16  *Name;
+  UINT8         Addr, Mclk;
+  CAM_PIN       Scl, Sda, Reset;
+  CAM_PIN       LdoEn[2];         // GPIO-enabled external LDOs (Bank 0 = none)
+  CAM_LDO       Ldo[4];           // PMIC rails besides VDDIO (Reg 0 = none)
+  UINT16        IdReg;            // the register with the model number
+} CAM_SENSOR;
+
+// LDO17M VDDIO_1.8V_CAM (group 1: 0.7 V + 25 mV -> 0x2C) is shared by all four.
+STATIC CONST CAM_LDO  mCamVddio = { 0x56, 0x2C, L"LDO17M VDDIO_1.8V_CAM" };
+
+STATIC CONST CAM_SENSOR  mCams[4] = {
+  { L"S5K2LD (main)", 0x10, 0, { CAM_PERIC0, 6 }, { CAM_PERIC0, 7 }, { CAM_GPM (22), 0 },
+    { { CAM_GPM (27), 0 }, { CAM_PERIC0 + 0x40, 6 } },
+    { { 0x5C, 0x1C, L"LDO23M VDDPHY_1.05V_CAM" }, { 0x59, 0x28, L"LDO20M VDD_VM_2.8V_OIS" }, { 0x58, 0x2C, L"LDO19M VDDD_1.8V_OIS" }, { 0 } },
+    0x0000 },
+  { L"IMX616 (front)", 0x1A, 1, { CAM_PERIC0, 2 }, { CAM_PERIC0, 3 }, { CAM_GPM (11), 0 },
+    { { CAM_ALIVE + 0x20, 4 }, { 0, 0 } },
+    { { 0x57, 0x1C, L"LDO18M VDDD_1.05V_VT" }, { 0 }, { 0 }, { 0 } },
+    0x0016 },
+  { L"HI847 (telephoto)", 0x21, 2, { CAM_PERIC0, 0 }, { CAM_PERIC0, 1 }, { CAM_GPM (32), 0 },
+    { { CAM_PERIC1 + 0xC0, 2 }, { CAM_PERIC0 + 0x40, 6 } },
+    { { 0x59, 0x28, L"LDO20M VDD_VM_2.8V_OIS" }, { 0x58, 0x2C, L"LDO19M VDDD_1.8V_OIS" }, { 0 }, { 0 } },
+    0x0716 },
+  { L"S5K3L6 (ultra-wide)", 0x2D, 3, { CAM_GPM (14), 0 }, { CAM_GPM (15), 0 }, { CAM_GPM (33), 0 },
+    { { CAM_PERIC1 + 0x00, 2 }, { 0, 0 } },
+    { { 0x4D, 0x1E, L"LDO8M VDDD_1.05V_WIDESUB" }, { 0 }, { 0 }, { 0 } },
+    0x0000 },
+};
+
+// S2MPS19 LDO on (enable bits 7:6 = 11). Only when its voltage is the DT's, unless camvset.
+STATIC
+BOOLEAN
+CamLdo (
+  IN CONST CAM_LDO  *L,
+  IN BOOLEAN        On
+  )
+{
+  UINT8  V = 0, N;
+
+  mPmicChannel = S2MPS19_SPEEDY;
+  if (EFI_ERROR (PmicRead (S2MPS19_PMIC, L->Reg, &V))) {
+    Log (L"  %s: no PMIC answer\n", L->Name);
+    return FALSE;
+  }
+  if (!On) {
+    PmicWrite (S2MPS19_PMIC, L->Reg, (UINT8)(V & 0x3F));
+    return TRUE;
+  }
+  if ((V & 0x3F) != L->Sel) {
+    if (!CAM_OPT ("camvset")) {
+      Log (L"  %s: CTRL %02x, voltage code %02x is not the DT's %02x - left alone (camvset sets it)\n", L->Name, V, V & 0x3F, L->Sel);
+      return FALSE;
+    }
+    V = (UINT8)((V & 0xC0) | L->Sel);
+  }
+  N = (UINT8)(V | 0xC0);
+  PmicWrite (S2MPS19_PMIC, L->Reg, N);
+  PmicRead (S2MPS19_PMIC, L->Reg, &N);
+  Log (L"  %s: CTRL %02x -> %02x\n", L->Name, V, N);
+  return (N & 0xC0) == 0xC0;
+}
+
+STATIC BOOLEAN CamRead16 (UINT8 Addr, UINT16 Reg, UINT16 *Val)
+{
+  BOOLEAN  Ok;
+  UINT8    Hi, Lo;
+
+  I2cStart ();
+  Ok = I2cByte ((UINT8)(Addr << 1)) && I2cByte ((UINT8)(Reg >> 8)) && I2cByte ((UINT8)Reg);
+  if (Ok) {
+    I2cStart ();
+    Ok = I2cByte ((UINT8)((Addr << 1) | 1));
+    if (Ok) {
+      Hi = I2cRead (FALSE);
+      Lo = I2cRead (TRUE);
+      *Val = (UINT16)((Hi << 8) | Lo);
+    }
+  }
+  I2cStop ();
+  return Ok;
+}
+
+STATIC
+VOID
+CamMclk (
+  IN UINT8    Ch,
+  IN BOOLEAN  On
+  )
+{
+  if (On) {
+    W32 (CAM_CMU_TOP + 0x1018 + 4 * Ch, R32 (CAM_CMU_TOP + 0x1018 + 4 * Ch) & ~1U);           // mux: OSCCLK 26 MHz
+    W32 (CAM_CMU_TOP + 0x1814 + 4 * Ch, R32 (CAM_CMU_TOP + 0x1814 + 4 * Ch) & ~0x1FU);        // divide by 1
+    SET32 (CAM_CMU_TOP + 0x201C + 4 * Ch, BIT21 | BIT20);                                      // gate on (manual)
+    GpioFunc (CAM_PERIC1 + 0xA0, Ch, 2);                                                       // gpc0-n: CIS_CLKn
+  } else {
+    GpioFunc (CAM_PERIC1 + 0xA0, Ch, 0);
+    CLR32 (CAM_CMU_TOP + 0x201C + 4 * Ch, BIT21 | BIT20);
+  }
+}
+
+STATIC
+VOID
+CamTestOne (
+  IN CONST CAM_SENSOR  *C,
+  IN BOOLEAN           Ipc
+  )
+{
+  UINT32  i, Found = 0;
+  UINT16  Id = 0, Rev = 0, Sony = 0, Hynix = 0;
+  BOOLEAN Ok;
+
+  Log (L"--- %s: I2C 0x%02x, MCLK %d ---\n", C->Name, C->Addr, C->Mclk);
+  GpioOut (C->Reset.Bank, C->Reset.Pin, 0);                                // sen_rst low
+  if (Ipc) {
+    CamLdo (&mCamVddio, TRUE);
+  }
+  gBS->Stall (500);
+  for (i = 0; i < 2; i++) {
+    if (C->LdoEn[i].Bank != 0) {
+      GpioOut (C->LdoEn[i].Bank, C->LdoEn[i].Pin, 1);
+      Log (L"  GPIO LDO enable %lx pin %d high\n", C->LdoEn[i].Bank, C->LdoEn[i].Pin);
+    }
+  }
+  for (i = 0; Ipc && (i < 4) && (C->Ldo[i].Reg != 0); i++) {
+    CamLdo (&C->Ldo[i], TRUE);
+  }
+  gBS->Stall (1000);
+  if (!CAM_OPT ("camnomclk")) {
+    CamMclk (C->Mclk, TRUE);
+    Log (L"  MCLK %d: mux %08x div %08x gate %08x, gpc0 CON %08x\n", C->Mclk, R32 (CAM_CMU_TOP + 0x1018 + 4 * C->Mclk),
+         R32 (CAM_CMU_TOP + 0x1814 + 4 * C->Mclk), R32 (CAM_CMU_TOP + 0x201C + 4 * C->Mclk), R32 (CAM_PERIC1 + 0xA0));
+  }
+  gBS->Stall (1500);
+  GpioOut (C->Reset.Bank, C->Reset.Pin, 1);                                // sen_rst high
+  gBS->Stall (10000);
+
+  // Bit-banged I2C on the sensor's bus pins (a 1-pin gpm bank has its pin at 0; both in one bank otherwise).
+  if (C->Scl.Bank == C->Sda.Bank) {
+    mI2cBank = C->Scl.Bank; mI2cScl = C->Scl.Pin; mI2cSda = C->Sda.Pin;
+    mI2cDelay = CAM_OPT ("camslow") ? 20 : 5;
+    I2cLine (mI2cScl, TRUE);
+    I2cLine (mI2cSda, TRUE);
+    Log (L"  I2C lines idle: SCL %d SDA %d (1 1 = pulled up, the sensor's VDDIO is on)\n",
+         (R32 (mI2cBank + 4) >> mI2cScl) & 1, (R32 (mI2cBank + 4) >> mI2cSda) & 1);
+    Ok = CamRead16 (C->Addr, 0x0000, &Id);
+    CamRead16 (C->Addr, 0x0002, &Rev);
+    CamRead16 (C->Addr, 0x0016, &Sony);
+    CamRead16 (C->Addr, 0x0716, &Hynix);
+    Log (L"  %s: %a  [0x0000] %04x  [0x0002] %04x  [0x0016] %04x  [0x0716] %04x  (model register 0x%04x)\n",
+         C->Name, Ok ? "ANSWERS" : "no answer", Id, Rev, Sony, Hynix, C->IdReg);
+    if (CAM_OPT ("camscan")) {
+      for (i = 0x08; i < 0x78; i++) {
+        I2cStart ();
+        if (I2cByte ((UINT8)(i << 1))) {
+          Log (L"  address 0x%02x answers\n", i);
+          Found++;
+        }
+        I2cStop ();
+      }
+      Log (L"  scan: %d addresses answer\n", Found);
+    }
+    mI2cBank = SND_GPP4; mI2cScl = 2; mI2cSda = 3; mI2cDelay = 5;
+  } else {
+    // 3L6: SCL and SDA are two 1-pin banks (gpm14, gpm15): one bank per line.
+    UINTN  SclBank = C->Scl.Bank, SdaBank = C->Sda.Bank;
+    Log (L"  (two-bank bus: SCL %lx SDA %lx) idle levels %d %d\n", SclBank, SdaBank, R32 (SclBank + 4) & 1, R32 (SdaBank + 4) & 1);
+    // Bit-bang with one bank per line: use the generic helpers per line by swapping the bank around each edge.
+    // Kept simple: an address-only probe and the ID read through a tiny local loop.
+    {
+      UINT8   Bytes[3] = { (UINT8)(C->Addr << 1), 0x00, 0x00 };
+      UINT32  b, k;
+      BOOLEAN Ack = TRUE;
+      #define L2(bank, h) do { if (h) W32 ((bank), R32 (bank) & ~0xFU); else { W32 ((bank) + 4, R32 ((bank) + 4) & ~1U); W32 ((bank), (R32 (bank) & ~0xFU) | 1U); } gBS->Stall (mI2cDelay); } while (0)
+      L2 (SdaBank, 1); L2 (SclBank, 1); L2 (SdaBank, 0); L2 (SclBank, 0);           // start
+      for (b = 0; Ack && b < 3; b++) {
+        for (k = 0; k < 8; k++) { L2 (SdaBank, (Bytes[b] << k) & 0x80); L2 (SclBank, 1); L2 (SclBank, 0); }
+        L2 (SdaBank, 1); L2 (SclBank, 1); Ack = !(R32 (SdaBank + 4) & 1); L2 (SclBank, 0);
+      }
+      if (Ack) {
+        L2 (SdaBank, 1); L2 (SclBank, 1); L2 (SdaBank, 0); L2 (SclBank, 0);         // repeated start
+        for (k = 0; k < 8; k++) { L2 (SdaBank, ((C->Addr << 1) | 1) << k & 0x80); L2 (SclBank, 1); L2 (SclBank, 0); }
+        L2 (SdaBank, 1); L2 (SclBank, 1); Ack = !(R32 (SdaBank + 4) & 1); L2 (SclBank, 0);
+        Id = 0;
+        for (b = 0; Ack && b < 2; b++) {
+          L2 (SdaBank, 1);
+          for (k = 0; k < 8; k++) { L2 (SclBank, 1); Id = (UINT16)((Id << 1) | (R32 (SdaBank + 4) & 1)); L2 (SclBank, 0); }
+          L2 (SdaBank, b == 1); L2 (SclBank, 1); L2 (SclBank, 0);
+        }
+      }
+      L2 (SdaBank, 0); L2 (SclBank, 1); L2 (SdaBank, 1);                             // stop
+      #undef L2
+      Log (L"  %s: %a  [0x0000] %04x\n", C->Name, Ack ? "ANSWERS" : "no answer", Id);
+    }
+  }
+
+  if (!CAM_OPT ("camkeep")) {
+    GpioOut (C->Reset.Bank, C->Reset.Pin, 0);
+    if (!CAM_OPT ("camnomclk")) {
+      CamMclk (C->Mclk, FALSE);
+    }
+    for (i = 0; Ipc && (i < 4) && (C->Ldo[i].Reg != 0); i++) {
+      CamLdo (&C->Ldo[i], FALSE);
+    }
+    for (i = 0; i < 2; i++) {
+      if (C->LdoEn[i].Bank != 0) {
+        GpioOut (C->LdoEn[i].Bank, C->LdoEn[i].Pin, 0);
+      }
+    }
+  }
+}
+
+STATIC
+VOID
+CamTest (
+  IN BOOLEAN  Ipc
+  )
+{
+  UINT32  i;
+  CHAR8   One[5] = "cam0";
+
+  if (!MapIo (CAM_ALIVE, 0x1000, L"ALIVE pinctrl") || !MapIo (CAM_CMGP, 0x1000, L"CMGP pinctrl") ||
+      !MapIo (CAM_PERIC0, 0x1000, L"PERIC0 pinctrl") || !MapIo (CAM_PERIC1, 0x1000, L"PERIC1 pinctrl") ||
+      !MapIo (CAM_CMU_TOP, 0x4000, L"CMU_TOP"))
+  {
+    return;
+  }
+  if (!Ipc) {
+    Log (L"camtest: no ACPM - the PMIC rails cannot be switched; trying with what is on\n");
+  }
+  for (i = 0; i < 4; i++) {
+    One[3] = (CHAR8)('0' + i);
+    if ((AsciiStrStr (mCamMode, "cam0") || AsciiStrStr (mCamMode, "cam1") || AsciiStrStr (mCamMode, "cam2") ||
+         AsciiStrStr (mCamMode, "cam3")) && !CAM_OPT (One))
+    {
+      continue;
+    }
+    CamTestOne (&mCams[i], Ipc);
+  }
+  if (Ipc && !CAM_OPT ("camkeep")) {
+    CamLdo (&mCamVddio, FALSE);
+  }
+}
+
 STATIC
 VOID
 SndTest (
@@ -2083,6 +2358,12 @@ R8sProbeMain (
 
   if (AsciiStrStr (Mode, "sndtest") != NULL) {
     SndTest (Ipc);
+    goto Done;
+  }
+  if (AsciiStrStr (Mode, "camtest") != NULL) {
+    Log (L"--- camera test ---\n");
+    mCamMode = Mode;
+    CamTest (Ipc);
     goto Done;
   }
   if (AsciiStrStr (Mode, "gpu") != NULL) {

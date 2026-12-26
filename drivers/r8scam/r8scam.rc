@@ -1,0 +1,22 @@
+//+-------------------------------------------------------------------------
+//
+//  Microsoft Windows
+//
+//  Copyright (C) Microsoft Corporation, 1999 - 1999
+//
+//  File:       captst.rc
+//
+//--------------------------------------------------------------------------
+
+#include <windows.h>
+
+#include <ntverp.h>
+
+#define VER_FILETYPE                VFT_DRV
+#define VER_FILESUBTYPE             VFT2_UNKNOWN
+#define VER_FILEDESCRIPTION_STR     "Galaxy S20 FE camera (r8scam)"
+#define VER_INTERNALNAME_STR        "r8scam.sys"
+#define VER_ORIGINALFILENAME_STR    "r8scam.sys"
+
+#include "common.ver"
+

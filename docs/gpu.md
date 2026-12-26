@@ -27,3 +27,44 @@ Status: **built, not tested on the phone yet.**
 5. Admin Command Prompt: `S:\gpu.cmd`. TWRP: `.\Pull-Logs.ps1`.
 
 To turn the GPU off again (for example after a crash at boot): TWRP, `.\Probe-Wifi.ps1 -Mode boot -Reboot` (without `-Gpu`). The GPU0 device then disappears and Windows goes back to the Basic Display Driver.
+
+## Variants
+
+### If the boot screen says `GPU: failed` (UEFI side)
+
+TWRP: `.\Probe-Wifi.ps1 -Mode boot -Gpu -GpuOpts <options> -Reboot`. Several options can be combined (`-GpuOpts low,bus`).
+
+| Option | What it changes | Try it when the log says |
+|---|---|---|
+| `low` / `mid` | 156 / 572 MHz instead of 260 | anything odd with the clock; `low` is the safest |
+| `nodvfs` | no ACPM call | the boot hangs after "DVFS channel" |
+| `noprep` | only the PMU write, no PLL/mux steps | "domain does not come on" |
+| `bus` | also switches the G3D bus/switch clock muxes to their PLLs | GPU_ID reads 0 or ffffffff, or jobs hang |
+| `gates` | forces CMU_G3D's clock gates on | GPU_ID reads 0 |
+| `s2mpu` | grants all RAM to the GPU's four S2MPUs (g3d0..3) with the generic HVC | MMU/bus faults on every job |
+| `s2mpuw` | the same with the Wi-Fi HVC | `s2mpu` was refused |
+
+The first log line `GPU: options ...` also records the bus muxes and gates as the bootloader left them.
+
+### If Windows has trouble with the driver (Windows side)
+
+Admin Command Prompt: `S:\gpuv.cmd <letter>`, restart. `S:\gpu.cmd` then records which variant was active.
+
+| Letter | Change | For |
+|---|---|---|
+| A | defaults | |
+| B | older Mali page-table format | the GPU faults on every job (MmuStatus in the log) |
+| C | GPU memory not cached | garbled picture, stale tiles |
+| D | outer-shareable memory | after C, another cache setting |
+| E | none of Samsung's G77 settings | hangs right after start |
+| F | no GPU reset at start | the log stops at the reset step |
+| G | one shader core | crashes under load, heat |
+| H | Mesa told the real chip (G77) | if the G57 disguise causes wrong rendering (Mesa may refuse it) |
+| I | display only (GPU not used) | desktop through the driver without 3D, to separate display from GPU problems |
+| J | Direct3D 10.0 instead of 10.1 | apps crash in the user-mode driver |
+| K | B + C | |
+| L | C + G + J | slowest, safest rendering |
+| X / Y | driver off / on | back to Basic Display without TWRP |
+
+The registry values behind the letters (Device Parameters of `ACPI\RWOA000A\0`): `R8sMmu`, `R8sShare`, `R8sCached`,
+`R8sQuirks`, `R8sReset`, `R8sCores`, `R8sProdId`, `R8sNoGpu`, `UmdDdi`, `R8sJsFlush`, `R8sCoherency`, `R8sMemattrLo/Hi`.
