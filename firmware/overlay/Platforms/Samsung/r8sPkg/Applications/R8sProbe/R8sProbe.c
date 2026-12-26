@@ -1791,85 +1791,103 @@ GpuOff (
   Log (L"GPU: switched off for Windows (STATUS %x after %d polls)\n", R32 (PMU_BASE + G3D_PMU_STAT), i);
 }
 
-// Read only: how the display pipeline scans the framebuffer (for a direct-flip r8sgpu).
-// DECON0 0x19050000, DPP DMA channels 0x19041000 + n * 0x1000 (dpp@0x1909n000's second reg),
-// the DPU SysMMUs 0x19100000/0x19110000/0x19120000 (regs-decon.h / regs-dpp.h, cal_9830).
+// The display pipeline (DPU), after Jesvi-iOS's MiniIOMobileFramebuffer.cpp (same SoC, flips working there):
+//   DECON_F 0x19050000: DATA_PATH_CONTROL_0 (+0x214) window w on = bit 4w; DATA_PATH_CONTROL_1 (+0x218) window
+//   w's channel = bits 4w..4w+2; SHADOW_REG_UPDATE_REQ (+0x60) bit 31 global, bit w the window.
+//   IDMA of channel c: 0x19090000 + 0x1000 * (c + 1) (the dpp node's first reg); BASE_Y8 +0x40, in use +0x840.
+//   (0x19041000.. is the DPP colour pipe, not the DMA: the first dputest wrote there.)
+//   The DMA registers read 0 to the non-secure side until the DPU's D-TZPC is restored: SMC 0x82000410
+//   (1, 0x19010204, 2), pd-dpu's need_smc, as for the GPU.
+#define DPU_DECON          0x19050000
+#define DPU_DMA(c)         (0x19090000 + 0x1000 * ((c) + 1))
+#define DPU_NEED_SMC       0x19010204
+
+STATIC UINT32  mDpuWin = 0xFF, mDpuCh = 0xFF;
+
 STATIC
 VOID
 DpuDump (
-  VOID
+  IN BOOLEAN  Restore
   )
 {
-  UINTN   D = 0x19050000, Dma;
-  UINT32  w, n;
+  UINTN   D = DPU_DECON;
+  UINT32  w, n, P0, P1;
+  UINT64  Ret;
 
-  // (The DPU SysMMUs are not read: their clock may be gated, and BASE_Y8 against the GOP
-  // framebuffer's address already says whether the DMA uses physical addresses.)
-  if (!MapIo (D, 0x2000, L"DECON0") || !MapIo (0x19041000, 0x7000, L"DPU DMA")) {
+  if (!MapIo (D, 0x2000, L"DECON0") || !MapIo (0x19090000, 0x8000, L"DPU DMA")) {
     return;
   }
-  Log (L"DPU: DECON0 GLOBAL %08x SHADOW_REQ %08x TRIG %08x TIMER %08x CLOCK %08x OUTFIFO %08x DATAPATH0 %08x DSIM %08x\n",
-       R32 (D + 0x0), R32 (D + 0x60), R32 (D + 0x70), R32 (D + 0x74), R32 (D + 0xF0), R32 (D + 0x120), R32 (D + 0x214), R32 (D + 0x250));
+  P0 = R32 (D + 0x214);
+  P1 = R32 (D + 0x218);
+  Log (L"DPU: DECON0 GLOBAL %08x SHADOW_REQ %08x TRIG %08x DATAPATH0 %08x DATAPATH1 %08x\n",
+       R32 (D + 0x0), R32 (D + 0x60), R32 (D + 0x70), P0, P1);
+  Log (L"DPU: IDMA0 as found: ENABLE %08x SRC_SIZE %08x BASE_Y8 %08x (in use %08x)\n",
+       R32 (DPU_DMA (0) + 0x0), R32 (DPU_DMA (0) + 0x10), R32 (DPU_DMA (0) + 0x40), R32 (DPU_DMA (0) + 0x840));
+  if (Restore) {
+    Ret = R8sSmc (0x82000410ULL, 1, DPU_NEED_SMC, 2);
+    Log (L"DPU: D-TZPC restore SMC answers %lx\n", Ret);
+  }
+  mDpuWin = mDpuCh = 0xFF;
   for (w = 0; w < 6; w++) {
-    Log (L"DPU: win%d CON0 %08x CON1 %08x START %08x END %08x\n", w,
-         R32 (D + 0x1000 + w * 0x30), R32 (D + 0x1004 + w * 0x30), R32 (D + 0x1008 + w * 0x30), R32 (D + 0x100C + w * 0x30));
+    if (P0 & (1U << (4 * w))) {
+      mDpuWin = w;
+      mDpuCh  = (P1 >> (4 * w)) & 7;
+    }
   }
-  for (n = 0; n < 7; n++) {
-    Dma = 0x19041000 + n * 0x1000;
-    Log (L"DPU: dma%d ENABLE %08x IN_CON %08x SRC_SIZE %08x SRC_OFF %08x IMG_SIZE %08x BASE_Y8 %08x (shadow %08x)\n", n,
-         R32 (Dma + 0x0), R32 (Dma + 0x8), R32 (Dma + 0x10), R32 (Dma + 0x14), R32 (Dma + 0x18), R32 (Dma + 0x40), R32 (Dma + 0x840));
+  for (n = 0; n < 6; n++) {
+    Log (L"DPU: IDMA%d ENABLE %08x IN_CON %08x SRC_SIZE %08x IMG_SIZE %08x BASE_Y8 %08x (in use %08x)%a\n", n,
+         R32 (DPU_DMA (n) + 0x0), R32 (DPU_DMA (n) + 0x8), R32 (DPU_DMA (n) + 0x10), R32 (DPU_DMA (n) + 0x18),
+         R32 (DPU_DMA (n) + 0x40), R32 (DPU_DMA (n) + 0x840), (n == mDpuCh) ? "  <- the panel's channel" : "");
   }
-  Log (L"DPU: the UEFI framebuffer (\"Display Reserved\") is at f1000000\n");
+  Log (L"DPU: window %d on channel %d; the UEFI framebuffer (\"Display Reserved\") is at f1000000\n", mDpuWin, mDpuCh);
 }
 
-// "dputest" (once): can the display show a buffer of ours without a CPU copy? A colour-bar
-// buffer below 4 GB goes into DPP DMA channel 0's BASE_Y8 (the channel set up for 1080x2400),
-// latched (1) by DECON0's shadow update request, then (2) with IDMA_SFR_UPDATE_FORCE; 4 s each,
-// then the UEFI framebuffer (f1000000) goes back the same ways. What the screen showed at each
-// step tells whether r8sgpu can flip by changing one register.
+// "dputest" (once): colour bars below 4 GB into the panel's channel's BASE_Y8, latched by a shadow update
+// (global + the window) as Jesvi-iOS's flipNow() does; 4 s; then back to what it read before.
 STATIC
 VOID
 DpuTest (
   VOID
   )
 {
-  UINTN                 D = 0x19050000, Dma = 0x19041000;
+  UINTN                 D = DPU_DECON, Dma;
   EFI_PHYSICAL_ADDRESS  Buf = 0xFFFFFFFF;
-  UINT32                *P, x, y, c, Pages = EFI_SIZE_TO_PAGES (1080 * 2400 * 4);
+  UINT32                *P, x, y, c, Old, Pages = EFI_SIZE_TO_PAGES (1080 * 2400 * 4), i;
 
-  DpuDump ();
+  DpuDump (TRUE);
+  if ((mDpuWin > 5) || (mDpuCh > 5)) {
+    Log (L"dputest: no single window/channel found\n");
+    return;
+  }
+  Dma = DPU_DMA (mDpuCh);
+  Old = R32 (Dma + 0x40);
   if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, Pages, &Buf))) {
     Log (L"dputest: no memory below 4 GB\n");
     return;
   }
   P = (UINT32 *)(UINTN)Buf;
   for (y = 0; y < 2400; y++) {
-    c = (y < 800) ? 0xFFFF0000 : (y < 1600) ? 0xFF00FF00 : 0xFF0000FF;     // red, green, blue bands
+    c = (y < 800) ? 0xFFFF0000 : (y < 1600) ? 0xFF00FF00 : 0xFF0000FF;
     for (x = 0; x < 1080; x++) {
-      P[y * 1080 + x] = ((x / 60 + y / 60) & 1) ? c : 0xFFFFFFFF;           // with a white checker
+      P[y * 1080 + x] = ((x / 60 + y / 60) & 1) ? c : 0xFFFFFFFF;
     }
   }
   WriteBackDataCacheRange (P, 1080 * 2400 * 4);
-  Log (L"dputest: colour bars at %lx\n", Buf);
+  Log (L"dputest: colour bars at %lx, channel %d's BASE_Y8 was %08x\n", Buf, mDpuCh, Old);
 
   W32 (Dma + 0x40, (UINT32)Buf);
-  W32 (D + 0x60, 0x8000003F);                 // SHADOW_REG_UPDATE_REQ: global + all windows
-  gBS->Stall (100000);
-  Log (L"dputest step 1 (shadow request): BASE_Y8 %08x shadow %08x SHADOW_REQ %08x - colour bars on screen?\n",
-       R32 (Dma + 0x40), R32 (Dma + 0x840), R32 (D + 0x60));
+  W32 (D + 0x60, R32 (D + 0x60) | BIT31 | (1U << mDpuWin));
+  for (i = 0; (i < 100) && (R32 (D + 0x60) & (BIT31 | (1U << mDpuWin))); i++) {
+    gBS->Stall (1000);
+  }
+  Log (L"dputest: after %d ms: BASE_Y8 %08x, in use %08x, SHADOW_REQ %08x - colour bars on screen?\n",
+       i, R32 (Dma + 0x40), R32 (Dma + 0x840), R32 (D + 0x60));
   gBS->Stall (4000000);
 
-  SET32 (Dma + 0x0, BIT4);                    // IDMA_SFR_UPDATE_FORCE
+  W32 (Dma + 0x40, (Old != 0) ? Old : 0xF1000000);
+  W32 (D + 0x60, R32 (D + 0x60) | BIT31 | (1U << mDpuWin));
   gBS->Stall (100000);
-  Log (L"dputest step 2 (update force): ENABLE %08x BASE_Y8 %08x shadow %08x\n", R32 (Dma + 0x0), R32 (Dma + 0x40), R32 (Dma + 0x840));
-  gBS->Stall (4000000);
-
-  W32 (Dma + 0x40, 0xF1000000);
-  W32 (D + 0x60, 0x8000003F);
-  SET32 (Dma + 0x0, BIT4);
-  gBS->Stall (100000);
-  Log (L"dputest step 3 (back to f1000000): BASE_Y8 %08x shadow %08x\n", R32 (Dma + 0x40), R32 (Dma + 0x840));
-  gBS->Stall (1000000);
+  Log (L"dputest: back: BASE_Y8 %08x in use %08x\n", R32 (Dma + 0x40), R32 (Dma + 0x840));
   gBS->FreePages (Buf, Pages);
 }
 
@@ -2514,7 +2532,7 @@ R8sProbeMain (
     goto Done;
   }
   if ((AsciiStrStr (Mode, "boot") != NULL) || (AsciiStrStr (Mode, "dpu") != NULL)) {
-    DpuDump ();                         // read only: the display pipeline, for direct flips
+    DpuDump (TRUE);                     // the display pipeline, and its D-TZPC restored (r8sgpu flips)
   }
   if ((AsciiStrStr (Mode, "gpu") != NULL) && (AsciiStrStr (Mode, "nogpu") == NULL)) {
     // "gputest" (once) or "... gpu" in the boot mode: G3D domain on and left on for Windows' r8sgpu.
