@@ -25,10 +25,15 @@ New-Item -ItemType Directory -Force -Path $dest | Out-Null
 
 Invoke-PhoneShell "mkdir -p /tmp/esp; umount /tmp/esp 2>/dev/null; mount -t vfat /dev/block/by-name/esp /tmp/esp" | Out-Null
 try {
-    foreach ($f in "r8s-diag.txt", "r8s-trace.txt", "r8s-winlog.txt", "r8s-probe.txt", "r8s-park.txt", "r8s-usb.txt", "r8s-evt.txt", "r8s-net.txt", "r8s-usbwin.txt") {
+    foreach ($f in "r8s-diag.txt", "r8s-trace.txt", "r8s-winlog.txt", "r8s-probe.txt", "r8s-park.txt", "r8s-usb.txt", "r8s-evt.txt", "r8s-net.txt", "r8s-usbwin.txt", "r8s-winver.txt") {
         $exists = Invoke-PhoneShell "[ -f /tmp/esp/$f ] && echo yes || echo no"
         if ($exists -ne "yes") { Write-Host "($f not found on the ESP)"; continue }
         Invoke-Adb pull "/tmp/esp/$f" (Join-Path $dest $f) | Out-Null
+    }
+    # Windows' kernel copied by S:\kcopy.cmd (binary, for the 8-core work).
+    if ((Invoke-PhoneShell "[ -f /tmp/esp/r8s-ntoskrnl.exe ] && echo yes || echo no") -eq "yes") {
+        Invoke-Adb pull /tmp/esp/r8s-ntoskrnl.exe (Join-Path $dest "ntoskrnl.exe") | Out-Null
+        Write-Host "kernel: ntoskrnl.exe"
     }
     # Crash dumps copied there by S:\dump.cmd (binary: listed, not printed).
     $dumps = Invoke-PhoneShell "ls /tmp/esp/r8s-dumps 2>/dev/null; true"
