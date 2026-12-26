@@ -363,20 +363,23 @@ static void PublishIdentity(MW_ADAPTER *A)
     ZwClose(key);
 }
 
-/* Read the fixed clock selected by UEFI. The CMU page is optional on old DSDTs. */
-static ULONG ReadG3dClock(PHYSICAL_ADDRESS Start, ULONG Length)
+/* The GPU's real clock: Exynos 990 CMU_TOP PLL_CON3_PLL_G3D (+0x10C, pll_0718x: enable 31,
+ * stable 29, M 25:16, P 13:8, S 2:0; FOUT = 26 MHz * M / (P << S)). The CMU page is optional. */
+static ULONG ReadG3dClock(MW_ADAPTER *A, PHYSICAL_ADDRESS Start, ULONG Length)
 {
     volatile ULONG *cmu = (volatile ULONG *)MmMapIoSpaceEx(Start, Length, PAGE_READONLY | PAGE_NOCACHE);
     if (cmu == NULL)
         return 0;
-    ULONG pll = READ_REGISTER_ULONG(cmu + 0x140 / sizeof(ULONG));
-    ULONG mode = READ_REGISTER_ULONG(cmu + 0x148 / sizeof(ULONG));
+    ULONG pll = READ_REGISTER_ULONG(cmu + 0x10C / sizeof(ULONG));
+    ULONG con0 = READ_REGISTER_ULONG(cmu + 0x100 / sizeof(ULONG));
     MmUnmapIoSpace((PVOID)cmu, Length);
+    MwLog(A, L"PllG3dCon3", pll);
+    MwLog(A, L"PllG3dCon0", con0);
 
     ULONG m = (pll >> 16) & 0x3ffU;
     ULONG p = (pll >> 8) & 0x3fU;
     ULONG s = pll & 7U;
-    if ((pll & 0xA0000090U) != 0xA0000010U || (mode & (1U << 30)) != 0 || m == 0 || p == 0)
+    if ((pll & (1U << 31)) == 0 || m == 0 || p == 0)
         return 0;
     ULONG64 hz = (26000000ULL * m) / ((ULONG64)p << s);
     return hz <= MAXULONG ? (ULONG)hz : 0;
@@ -407,8 +410,9 @@ static NTSTATUS MapGpu(MW_ADAPTER *A)
                 A->Gpu.PmuLength = d->u.Memory.Length;
                 A->Gpu.Pmu = (volatile ULONG *)MmMapIoSpaceEx(d->u.Memory.Start, d->u.Memory.Length,
                                                               PAGE_READWRITE | PAGE_NOCACHE);
-            } else if (d->u.Memory.Start.QuadPart == 0x13800000 && d->u.Memory.Length == 0x1000) {
-                ULONG hz = ReadG3dClock(d->u.Memory.Start, d->u.Memory.Length);
+            } else if (d->u.Memory.Start.QuadPart == 0x1A330000 && d->u.Memory.Length == 0x1000) {
+                ULONG hz = ReadG3dClock(A, d->u.Memory.Start, d->u.Memory.Length);
+                MwLog(A, L"GpuClkMeasuredHz", hz);
                 if (hz != 0)
                     A->GpuClk = hz;
             }

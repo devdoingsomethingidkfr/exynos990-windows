@@ -1743,6 +1743,27 @@ GpuDump (
        R32 (g + 0x304), R32 (g + 0x020), R32 (g + 0x1000), R32 (g + 0x2000), R32 (g + 0x048));
 }
 
+// Read only: the GPU's power state and PLL_G3D (CMU_TOP +0x10C, pll_0718x, FOUT = 26 MHz * M / (P << S)).
+STATIC
+VOID
+GpuClockLog (
+  VOID
+  )
+{
+  UINT32  Con3, M, P, S;
+
+  if (!MapIo (G3D_CMU_TOP, 0x1000, L"CMU_TOP")) {
+    return;
+  }
+  Con3 = R32 (G3D_CMU_TOP + 0x10C);
+  M    = (Con3 >> 16) & 0x3FF;
+  P    = (Con3 >> 8) & 0x3F;
+  S    = Con3 & 7;
+  Log (L"GPU clock: EMBEDDED_G3D STATUS %x, PLL_G3D CON3 %08x (enable %d stable %d M %d P %d S %d) = %d MHz, CON0 %08x\n",
+       R32 (PMU_BASE + G3D_PMU_STAT), Con3, (Con3 >> 31) & 1, (Con3 >> 29) & 1, M, P, S,
+       (P != 0) ? (UINT32)((26ULL * M) / ((UINT64)P << S)) : 0, R32 (G3D_CMU_TOP + 0x100));
+}
+
 // TRUE when the G3D domain is on, the GPU's registers are reachable and GPU_ID looks like a Mali.
 STATIC
 BOOLEAN
@@ -1835,6 +1856,7 @@ GpuOn (
     Log (L"GPU: no ACPM DVFS: clock left at the PLL's reset rate\n");
   }
   Log (L"GPU: PLL_G3D CON0 %08x CON1 %08x\n", R32 (G3D_CMU_TOP + 0x100), R32 (G3D_CMU_TOP + 0x104));
+  GpuClockLog ();
 
   if (GPU_OPT ("gpus2mpu")) {
     UINT64  Fid = GPU_OPT ("gpus2mpuw") ? HVC_S2MPU_GRANT : (HVC_S2MPU_GRANT - 1);
@@ -2367,6 +2389,9 @@ R8sProbeMain (
     mCamMode = Mode;
     CamTest (Ipc);
     goto Done;
+  }
+  if ((AsciiStrStr (Mode, "boot") != NULL) && (AsciiStrStr (Mode, "gpu") == NULL)) {
+    GpuClockLog ();                     // read only: what the bootloader left the GPU at
   }
   if (AsciiStrStr (Mode, "gpu") != NULL) {
     // "gputest" (once) or "... gpu" in the boot mode: G3D domain on and left on for Windows' r8sgpu.
