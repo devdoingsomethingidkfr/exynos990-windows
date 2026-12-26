@@ -336,3 +336,8 @@ the user's own copy on the PC: line handlers in .text slack that call the MSI ha
 A: ids 0-2 with the chip on 1 vector; B: ids 0-15 with 16 vectors), and the granted message count
 forced (the chip's vector tables exist for 32/16/8/1). r8spcie 0.6 connects an ISR of its own to
 the child's interrupt that clears the DesignWare MSI status and Samsung's ELBI pulse.
+
+**Wi-Fi works (2026-12-26, tested on the phone):** with patched variant B, r8spcie 0.6 and
+PCW0 `_CCA 0`, Windows connected to WPA2 Wi-Fi with internet. The last missing piece was cache
+coherency: without `_CCA` Windows treated the PCIe DMA as coherent and the WPA key exchange
+timed out (576 bytes received vs 57 KB sent).
