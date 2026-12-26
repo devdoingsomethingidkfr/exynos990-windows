@@ -14,6 +14,7 @@ Abstract:
 --*/
 #include "definitions.h"
 #include "hw.h"
+#include "r8shw.h"
 
 //=============================================================================
 // CSimpleAudioSampleHW
@@ -376,11 +377,13 @@ Return Value:
 
 --*/
 {
-    UNREFERENCED_PARAMETER(ulChannel);
-
     if (ulNode < MAX_TOPOLOGY_NODES)
     {
         m_MuteControls[ulNode] = fMute;
+    }
+    if (ulChannel == 0)
+    {
+        R8sHwSetMute(fMute ? TRUE : FALSE);     // r8saudio: the amplifiers' digital volume
     }
 } // SetMixerMute
 
@@ -437,10 +440,12 @@ Return Value:
 
 --*/
 {
-    UNREFERENCED_PARAMETER(ulChannel);
-
     if (ulNode < MAX_TOPOLOGY_NODES)
     {
         m_VolumeControls[ulNode] = lVolume;
+    }
+    if (ulChannel == 0)
+    {
+        R8sHwSetVolume(lVolume);                // r8saudio: the amplifiers' digital volume
     }
 } // SetMixerVolume

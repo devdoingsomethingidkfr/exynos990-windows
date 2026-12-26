@@ -10,3 +10,5 @@ VOID     R8sHwStart(_In_ PHYSICAL_ADDRESS Buffer, _In_ ULONG Bytes);
 VOID     R8sHwStop(VOID);
 ULONG    R8sHwPosition(_In_ ULONG Bytes);   /* where the DMA reads, bytes into the buffer */
 BOOLEAN  R8sHwReady(VOID);
+VOID     R8sHwSetVolume(_In_ LONG Volume);   /* Windows' endpoint volume, 1/65536 dB (-96..0 dB) */
+VOID     R8sHwSetMute(_In_ BOOLEAN Mute);

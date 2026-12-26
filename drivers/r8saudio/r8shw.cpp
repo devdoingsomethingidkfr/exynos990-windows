@@ -29,6 +29,19 @@ static BOOLEAN gReady, gAmpOk[2], gRunning;
 static const UCHAR gAmpAddr[2] = { 0x41, 0x40 };       /* top (slot 0), bottom (slot 1) */
 static const ULONG gAmpReset[2] = { 4, 5 };
 static FAST_MUTEX gLock;
+static LONG gVolume;                    /* Windows' level, 1/65536 dB */
+static BOOLEAN gMute;
+
+/* the amplifiers' digital volume (1/8 dB two's complement in 13:3; 0x400 mute) for Windows' level, under our cap */
+static ULONG AmpVolReg(VOID)
+{
+    LONG below = AMP_BELOW + (LONG)((-(LONGLONG)gVolume * 8) / 65536);
+
+    if (gMute || below >= 816) {
+        return 0x400;
+    }
+    return (ULONG)(-below) & 0x7FF;
+}
 
 static ULONG Rd(volatile UCHAR *b, ULONG o) { return READ_REGISTER_ULONG((volatile ULONG *)(b + o)); }
 static VOID Wr(volatile UCHAR *b, ULONG o, ULONG v) { WRITE_REGISTER_ULONG((volatile ULONG *)(b + o), v); }
@@ -270,7 +283,7 @@ static VOID AmpUp(UCHAR A)
     }
     AmpWrite(A, 0x10010, 0x01000000);
     if ((st & 0x01000000) && !(st & 0x800281C0)) {
-        AmpUpd(A, 0x6000, 0x7FFUL << 3, ((ULONG)(-(LONG)AMP_BELOW) & 0x7FF) << 3);
+        AmpUpd(A, 0x6000, 0x7FFUL << 3, AmpVolReg() << 3);
     }
 }
 
@@ -451,4 +464,39 @@ ULONG R8sHwPosition(_In_ ULONG Bytes)
     }
     st = Rd(gAbox, RDMA(0x30));
     return (((((st >> 12) & 0xFFFF) << 4) + (st & 0xFFF)) % Bytes);
+}
+
+static VOID ApplyVolume(VOID)
+{
+    if (!gReady || KeGetCurrentIrql() > APC_LEVEL) {
+        return;
+    }
+    ExAcquireFastMutex(&gLock);
+    if (gRunning) {
+        for (ULONG i = 0; i < 2; i++) {
+            if (gAmpOk[i]) {
+                AmpUpd(gAmpAddr[i], 0x6000, 0x7FFUL << 3, AmpVolReg() << 3);
+            }
+        }
+    }
+    ExReleaseFastMutex(&gLock);
+}
+
+VOID R8sHwSetVolume(_In_ LONG Volume)
+{
+    if (Volume > 0) {
+        Volume = 0;
+    }
+    if (Volume != gVolume) {
+        gVolume = Volume;
+        ApplyVolume();
+    }
+}
+
+VOID R8sHwSetMute(_In_ BOOLEAN Mute)
+{
+    if (Mute != gMute) {
+        gMute = Mute;
+        ApplyVolume();
+    }
 }
