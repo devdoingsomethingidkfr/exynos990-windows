@@ -20,7 +20,7 @@
   this was added; this script adds the lines to an older one).
 #>
 param(
-    [ValidateSet("acpm", "wifi", "boot")][string]$Mode = "acpm",
+    [ValidateSet("acpm", "wifi", "boot", "usbtest")][string]$Mode = "acpm",
     [switch]$Off,       # remove the cfg (stops "boot" mode)
     [string]$Probe = "",
     [switch]$Reboot

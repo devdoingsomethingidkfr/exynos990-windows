@@ -917,9 +917,6 @@ PcieMsiSetupAndTest (
     // Every boot: no test loads (Qualcomm's driver loads the firmware itself); just make the
     // RAM reachable for the chip.
     S2mpuGrantRam (S2MPU_HSI1, L"PCIe");
-    // USB (DWC3, HSI0) is behind its own S2MPU: Windows' xHCI saw the device connect but
-    // every control transfer failed (code 43), as Wi-Fi's DMA did before its grant.
-    S2mpuGrantRam ((1ULL << 16) | 23, L"USB (HSI0)");
   } else if ((Bhi != 0) && (Bhi + 0x40 <= BarSize)) {
     // All three always: the chip also raises vector 0 to report a failed load, so an MSI
     // alone doesn't mean success (first run stopped after A because of that).
@@ -1171,6 +1168,50 @@ PcieReadEndpoint (
 
 // ---------------------------------------------------------------- main
 
+//
+// "usbtest" (one-shot): is USB (DWC3, HSI0 = S2MPU instance 23) behind an S2MPU we can grant
+// to? Granting all RAM to it in "wifi boot" hung the boot (or took minutes), so: one granule
+// per VID, each step logged and flushed before the call, then 16 granules with a VID that
+// answered 0.
+//
+STATIC
+VOID
+UsbS2mpuTest (
+  VOID
+  )
+{
+  EFI_PHYSICAL_ADDRESS  Buf = 0xFFFFFFFF;
+  UINT64                Ret, Vid, Good = 0xFF;
+  UINT32                i, Refused = 0;
+
+  if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, 32, &Buf))) {
+    Log (L"usbtest: no buffer\n");
+    return;
+  }
+  Buf = (Buf + S2MPU_GRANULE - 1) & ~(S2MPU_GRANULE - 1);       // 64 KB aligned, inside the 128 KB
+  for (Vid = 0; Vid <= 2; Vid++) {
+    Log (L"usbtest: HSI0 (instance 23) VID %lu, one granule at %lx ...\n", Vid, Buf);
+    Ret = R8sHvc (HVC_S2MPU_GRANT, (Vid << 16) | 23, Buf, S2MPU_GRANULE, S2MPU_RW);
+    Log (L"usbtest:   answer %lx\n", Ret);
+    if ((Ret == 0) && (Good == 0xFF)) {
+      Good = Vid;
+    }
+  }
+  Log (L"usbtest: PCIe (HSI1, instance 24) VID 1 for comparison ...\n");
+  Log (L"usbtest:   answer %lx\n", R8sHvc (HVC_S2MPU_GRANT, S2MPU_HSI1, Buf, S2MPU_GRANULE, S2MPU_RW));
+  if (Good == 0xFF) {
+    Log (L"usbtest: no VID accepted for HSI0\n");
+    return;
+  }
+  Log (L"usbtest: 16 granules with VID %lu ...\n", Good);
+  for (i = 0; i < 16; i++) {
+    if (R8sHvc (HVC_S2MPU_GRANT, (Good << 16) | 23, 0x880000000ULL + i * S2MPU_GRANULE, S2MPU_GRANULE, S2MPU_RW) != 0) {
+      Refused++;
+    }
+  }
+  Log (L"usbtest: done, %u of 16 refused\n", Refused);
+}
+
 EFI_STATUS
 EFIAPI
 R8sProbeMain (
@@ -1188,6 +1229,10 @@ R8sProbeMain (
   Wifi      = (AsciiStrnCmp (Mode, "wifi", 4) == 0);   // "wifi" (once) or "wifi boot" (every boot)
   mBootMode = (AsciiStrStr (Mode, "boot") != NULL);
   mQuiet    = mBootMode && (AsciiStrStr (Mode, "verbose") == NULL);
+  if (AsciiStrStr (Mode, "usbtest") != NULL) {
+    UsbS2mpuTest ();
+    goto Done;
+  }
   if (mQuiet) {
     Print (L"Wi-Fi: powering the chip ...\n");
   }
