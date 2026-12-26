@@ -70,6 +70,7 @@ void MwCommandSettings(MW_ADAPTER *A)
     /* VsyncTimer (default 1): the emulated vsync at the mode's own rate on
      * a high-resolution timer. 0: the 16 ms KTIMER it always was. */
     A->VsyncMode = MwSetting(A, L"VsyncTimer", 1) != 0 ? 1 : 0;
+    A->VsyncTe = MwSetting(A, L"VsyncTe", 1) != 0;
     A->SliceRead = TRUE;
 }
 
@@ -1324,6 +1325,7 @@ static BOOLEAN VsyncExArm(MW_ADAPTER *A)
     p = VsyncWant(A);
     A->VsyncBase = (LONGLONG)KeQueryInterruptTime();
     A->VsyncN = 0;
+    A->VsyncTeFired = 0;
     InterlockedExchange64(&A->VsyncArmed, p);
     InterlockedIncrement(&A->VsyncRearms);
     MwLog(A, L"VsyncPeriod100ns", (ULONG)p);
@@ -1349,6 +1351,52 @@ static void VsyncExCancel(MW_ADAPTER *A)
     }
 }
 
+/* r8s: vsync on the panel's real frame starts (Jesvi-iOS reads the same DECON counters, its
+ * fb_irq the interrupt behind them). DECON_F FRAME_COUNT (+0x2A0) steps when a frame starts on a
+ * TE; a flip's base, written before, is latched then (ScanSetBase). The timer is aimed 2 ms before
+ * the next frame should start and then looks every 250 us; the first change at least
+ * period - 2 ms after the last vsync is the vsync. No change by period + 4 ms (panel off, or the
+ * counter does not move): a vsync anyway, as the plain timer, counted in VsyncTeMiss. */
+#define VSYNC_TE_FRAME_COUNT    0x2A0u
+#define VSYNC_TE_EARLY          20000LL     /* 2 ms, in 100 ns */
+#define VSYNC_TE_POLL           2500LL      /* 250 us */
+#define VSYNC_TE_LATE           40000LL     /* 4 ms */
+static void VsyncTeTick(MW_ADAPTER *A)
+{
+    LONGLONG p = A->VsyncArmed, now = (LONGLONG)KeQueryInterruptTime(), next;
+    ULONG fc = READ_REGISTER_ULONG((volatile ULONG *)(A->ScanDecon + VSYNC_TE_FRAME_COUNT));
+    BOOLEAN fire = FALSE;
+    EXT_SET_PARAMETERS sp;
+
+    A->VsyncTePolls++;
+    if (A->VsyncTeFired == 0) {
+        /* first tick: take the counter as it is, wait for its next step */
+        A->VsyncTeFired = now - p + VSYNC_TE_EARLY;
+        A->VsyncTeLast = fc;
+    }
+    if (fc != A->VsyncTeLast) {
+        A->VsyncTeLast = fc;
+        if (now - A->VsyncTeFired >= p - VSYNC_TE_EARLY) {
+            fire = TRUE;
+            A->VsyncTeHits++;
+        }
+    } else if (now - A->VsyncTeFired >= p + VSYNC_TE_LATE) {
+        fire = TRUE;
+        A->VsyncTeMiss++;
+    }
+    if (fire) {
+        A->VsyncTeFired = now;
+        VsyncDpc(NULL, A, NULL, NULL);
+        next = p - VSYNC_TE_EARLY;
+    } else {
+        next = VSYNC_TE_POLL;
+    }
+    if (A->VsyncArmed == 0)
+        return;
+    ExInitializeSetTimerParameters(&sp);
+    ExSetTimer(A->VsyncEx, -next, 0, &sp);
+}
+
 /* The high-resolution timer's tick, at DISPATCH_LEVEL: the same work as
  * the KTIMER's DPC, then the next tick. Every 64th tick it looks whether
  * the mode's period changed (a mode set does not turn the interrupt off
@@ -1359,7 +1407,9 @@ static VOID VsyncExCallback(PEX_TIMER Timer, PVOID Context)
     UNREFERENCED_PARAMETER(Timer);
 
     InterlockedIncrement(&a->VsyncInCb);
-    if (!a->Stopping && a->VsyncOn && a->VsyncArmed != 0) {
+    if (!a->Stopping && a->VsyncOn && a->VsyncArmed != 0 && a->VsyncTe && a->ScanDecon != NULL) {
+        VsyncTeTick(a);
+    } else if (!a->Stopping && a->VsyncOn && a->VsyncArmed != 0) {
         VsyncDpc(NULL, a, NULL, NULL);
         if ((a->Vsyncs & 63) == 0 && MwVsyncRearm((mwv_u64)a->VsyncArmed, (mwv_u64)VsyncWant(a)))
             (void)VsyncExArm(a);

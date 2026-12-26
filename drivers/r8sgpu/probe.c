@@ -679,6 +679,10 @@ static void WatchdogTick(MW_WATCHDOG *W, ULONG Seconds)
         PutDword(key, L"Wd_ScanLastFormat", A->ScanLastFormat);
         PutDword(key, L"Wd_ScanLastPages", A->ScanLastPages);
         PutDword(key, L"Wd_ScanLastWhy", A->ScanLastWhy);
+        PutDword(key, L"Wd_VsyncTe", A->VsyncTe && A->ScanDecon != NULL);
+        PutDword(key, L"Wd_VsyncTeHits", A->VsyncTeHits);
+        PutDword(key, L"Wd_VsyncTeMiss", A->VsyncTeMiss);
+        PutDword(key, L"Wd_VsyncTePolls", A->VsyncTePolls);
         // Keep the most recent active interval for offline inspection.
         if (W->SampleTime == 0) {
             PutDword(key, L"Wd_ScanSampleMs", 0);

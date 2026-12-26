@@ -1651,6 +1651,7 @@ STATIC ACPM_CH  mDvfsCh;
 //
 // Variants, as extra words in the mode (Probe-Wifi.ps1 -Gpu -GpuOpts low,bus,...):
 //   gpulow     156 MHz instead of 260 (lowest DVFS level)     gpumid   572 MHz
+//   gpuclk=NNN that clock in MHz (Probe-Wifi.ps1 -GpuMhz), through ACPM like the others
 //   gpunodvfs  no ACPM call at all (clock left at the PLL's reset rate)
 //   gpunoprep  skip the PLL / mux steps before the power-on (PMU only)
 //   gpubus     also switch the G3D bus and switch muxes (CMU_G3D +0x610, +0x620) to their PLLs
@@ -1892,6 +1893,61 @@ DpuTest (
 }
 
 // TRUE when the G3D domain is on, the GPU's registers are reachable and GPU_ID looks like a Mali.
+//
+// Clocks for Windows, as Jesvi-iOS's redwood_exynos_acpm.c sets them (ACPM DVFS channel, FREQ_REQ = domain, kHz;
+// domains MIF 0, CL0 2 (A55), CL1 3 (A76), CL2 4 (M5), G3D 10). The bootloader leaves them low (Jesvi: the M5s at
+// 266 MHz, the GPU at its boot clock) and Windows has no governor of its own here, so nothing raises them.
+// Every boot: what each domain runs at (FREQ_GET, read only). "perf" (Probe-Wifi.ps1 -Perf): Jesvi's values that
+// are not the tops -- memory 2028 MHz (its dvfs_mif), A55 1456 and A76 1794 (the first thermal step, its "mid"),
+// GPU 572 (its frame floor; "gpuclk=" wins) -- in Jesvi's order. "perfm5": also the M5s at 1586 (mid), asked last as
+// Jesvi does. Jesvi's warning: at the tops with no thermal control their phone reached 108 C and reset.
+//
+STATIC
+VOID
+ClockSetup (
+  IN CONST CHAR8  *Mode
+  )
+{
+  STATIC CONST struct { UINT32 Domain; CONST CHAR16 *Name; UINT32 Khz; } Set[] = {
+    { 0, L"MIF (memory)", 2028000 }, { 2, L"CL0 (A55)", 1456000 }, { 3, L"CL1 (A76)", 1794000 },
+    { 10, L"G3D (GPU)", 572000 }, { 4, L"CL2 (M5)", 1586000 },
+  };
+  UINT32      Cmd[4], i;
+  EFI_STATUS  Status;
+  BOOLEAN     Perf = AsciiStrStr (Mode, "perf") != NULL, M5 = AsciiStrStr (Mode, "perfm5") != NULL;
+
+  if (!AcpmOpenDvfs ()) {
+    Log (L"clocks: no ACPM DVFS channel\n");
+    return;
+  }
+  for (i = 0; i < ARRAY_SIZE (Set); i++) {
+    Cmd[0] = Set[i].Domain; Cmd[1] = 0; Cmd[2] = 1 /* FREQ_GET */; Cmd[3] = 0;
+    Status = AcpmDvfs (Cmd);
+    Log (L"clocks: %s at boot: %d kHz (%r)\n", Set[i].Name, Cmd[1], Status);
+  }
+  if (!Perf) {
+    return;
+  }
+  for (i = 0; i < ARRAY_SIZE (Set); i++) {
+    if ((Set[i].Domain == 10) && (AsciiStrStr (Mode, "gpuclk=") != NULL)) {
+      continue;                         // GpuOn asked for the clock given
+    }
+    if ((Set[i].Domain == 4) && !M5) {
+      continue;
+    }
+    Cmd[0] = Set[i].Domain; Cmd[1] = Set[i].Khz; Cmd[2] = 0 /* FREQ_REQ */; Cmd[3] = 0;
+    Status = AcpmDvfs (Cmd);
+    gBS->Stall (2000);
+    Cmd[0] = Set[i].Domain; Cmd[1] = 0; Cmd[2] = 1; Cmd[3] = 0;
+    (void)AcpmDvfs (Cmd);
+    Log (L"clocks: %s asked %d kHz (%r): now %d kHz\n", Set[i].Name, Set[i].Khz, Status, Cmd[1]);
+  }
+  GpuClockLog ();
+  if (mQuiet) {
+    Print (L"clocks: performance set\n");
+  }
+}
+
 STATIC
 BOOLEAN
 GpuOn (
@@ -1966,6 +2022,17 @@ GpuOn (
 
   // Clock and voltage: ACPM DVFS.
   Khz = GPU_OPT ("gpulow") ? 156000 : GPU_OPT ("gpumid") ? 572000 : G3D_START_KHZ;
+  {
+    // "gpuclk=NNN" (Probe-Wifi.ps1 -GpuMhz): that many MHz, 100 to 900; ACPM picks the level and its voltage.
+    CONST CHAR8  *C = AsciiStrStr (mGpuMode, "gpuclk=");
+    if (C != NULL) {
+      UINTN  Mhz = AsciiStrDecimalToUintn (C + 7);
+      if ((Mhz >= 100) && (Mhz <= 900)) {
+        Khz = (UINT32)Mhz * 1000;
+      }
+      Log (L"GPU: gpuclk=%d MHz asked: %d kHz\n", Mhz, Khz);
+    }
+  }
   if (GPU_OPT ("gpunodvfs")) {
     Log (L"GPU: gpunodvfs - no ACPM call\n");
   } else if (Ipc && AcpmOpenDvfs ()) {
@@ -2546,6 +2613,10 @@ R8sProbeMain (
     if (AsciiStrStr (Mode, "gputest") != NULL) {
       goto Done;
     }
+  }
+  if (mBootMode && Ipc) {
+    Log (L"--- clocks for Windows ---\n");
+    ClockSetup (Mode);
   }
   if (mBootMode) {
     // Every boot: the audio block powered and clocked for Windows' r8saudio (it does ABOX and the amplifiers).

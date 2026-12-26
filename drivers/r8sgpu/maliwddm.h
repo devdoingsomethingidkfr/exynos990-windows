@@ -537,6 +537,11 @@ struct _MW_ADAPTER {
     volatile LONG VsyncRearms;
     LONGLONG VsyncBase, VsyncN; /* interrupt time of tick 0, ticks since */
     ULONG VsyncLate;            /* ticks found already due, skipped */
+    /* r8s VsyncTe (default 1, with ScanOut's DECON mapped): each vsync is the panel's real frame
+     * start (DECON FRAME_COUNT changing), looked for from 2 ms before it is due. */
+    BOOLEAN VsyncTe;
+    ULONG VsyncTeLast, VsyncTeHits, VsyncTeMiss, VsyncTePolls;
+    LONGLONG VsyncTeFired;
     PHYSICAL_ADDRESS ScanAddr;
     struct _MW_ALLOCATION *volatile ScanAlloc;
     struct _MW_ALLOCATION *ShownAlloc;

@@ -14,6 +14,8 @@
     -Mode camtest  once: power each camera, give it its clock, read its ID over I2C (logged).
                  -CamOpts 0..3 (one camera), nomclk, vset, slow, keep, scan (docs/camera.md).
     -Mode boot -Gpu  the normal every-boot mode plus the GPU power-on (needed by r8sgpu.sys).
+    -Mode boot -Perf  faster clocks every boot: memory 2028 MHz, A55 1456, A76 1794, GPU 572 (-PerfM5: M5 cores 1586 too)
+    -Mode boot -GpuMhz 702  ask the power controller (ACPM) for that GPU clock at every boot (572, 702, 800 ...)
     -Mode boot -NoGpu  rescue: the GPU switched off at boot, so Windows doesn't load r8sgpu
                  (the bootloader leaves the GPU on: without this Windows always finds it).
     -GpuOpts a,b     GPU power-on variants, e.g. -GpuOpts low,bus : low (156 MHz), mid (572 MHz),
@@ -33,6 +35,9 @@ param(
     [ValidateSet("acpm", "wifi", "boot", "usbtest", "sndtest", "gputest", "camtest", "dputest")][string]$Mode = "acpm",
     [switch]$Gpu,       # with -Mode boot: also power the GPU on every boot (for r8sgpu.sys)
     [switch]$NoGpu,     # with -Mode boot: switch the GPU off so Windows doesn't load r8sgpu (rescue)
+    [switch]$Perf,      # with -Mode boot: memory 2028 MHz, A55 1456, A76 1794, GPU 572 every boot (Jesvi-iOS's values, docs/gpu.md)
+    [switch]$PerfM5,    # with -Perf: also the M5 big cores at 1586 MHz (asked last)
+    [ValidateRange(0, 900)][int]$GpuMhz = 0,  # with -Mode boot: ask ACPM for this GPU clock every boot (0: leave the bootloader's 260 MHz)
     [ValidateSet("0", "1", "2", "3", "nomclk", "vset", "slow", "keep", "scan")][string[]]$CamOpts = @(),  # camtest variants (docs/camera.md)
     [ValidateSet("low", "mid", "nodvfs", "noprep", "bus", "gates", "s2mpu", "s2mpuw")][string[]]$GpuOpts = @(),  # GPU power-on variants (docs/gpu.md)
     [switch]$Off,       # remove the cfg (stops "boot" mode)
@@ -113,6 +118,8 @@ try {
     $cfgLocal = Join-Path $env:TEMP "r8s-probe.cfg"
     $text = if ($Mode -eq "boot") { if ($NoGpu) { "wifi boot nogpu" } elseif ($Gpu -or $GpuOpts) { "wifi boot gpu" } else { "wifi boot" } } else { $Mode }
     foreach ($o in $GpuOpts) { $text += " gpu$o" }
+    if ($GpuMhz -gt 0 -and -not $NoGpu) { $text += " gpuclk=$GpuMhz" }
+    if ($Perf -and $Mode -eq "boot") { $text += $(if ($PerfM5) { " perfm5" } else { " perf" }) }
     foreach ($o in $CamOpts) { $text += " cam$o" }
     [IO.File]::WriteAllText($cfgLocal, $text, [Text.Encoding]::ASCII)
     Invoke-Adb push $cfgLocal /tmp/esp/r8s-probe.cfg | Out-Null

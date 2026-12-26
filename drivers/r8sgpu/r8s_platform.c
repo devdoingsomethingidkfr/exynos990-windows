@@ -276,8 +276,17 @@ static void ScanReleaseResources(MW_ADAPTER *A)
         A->ScanDma = NULL;
     }
     if (A->ScanDecon != NULL) {
-        MmUnmapIoSpace(A->ScanDecon, 0x1000);
+        /* the TE-locked vsync (command.c VsyncTeTick) reads it from a timer callback */
+        PUCHAR decon = A->ScanDecon;
         A->ScanDecon = NULL;
+        KeMemoryBarrier();
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            LARGE_INTEGER ms;
+            ms.QuadPart = -10000;
+            for (ULONG i = 0; i < 100 && A->VsyncInCb != 0; i++)
+                KeDelayExecutionThread(KernelMode, FALSE, &ms);
+        }
+        MmUnmapIoSpace(decon, 0x1000);
     }
 }
 
