@@ -131,8 +131,8 @@ typedef struct _DEVICE_CONTEXT {
     UCHAR           CcStat;         /* last seen, 0xFF = not read yet */
     BOOLEAN         UsbcOk;
     ULONG           OtgOn;          /* times the 5 V output was switched on */
-    BOOLEAN         ForceOtg;
-    BOOLEAN         Boosting;       /* 5 V output on (OTG) */       /* registry ForceOtg = 1: 5 V out unless a charger/PC is seen */
+    BOOLEAN         ForceOtg;       /* registry ForceOtg = 1: 5 V out unless a charger/PC is seen */
+    BOOLEAN         Boosting;       /* 5 V output on (OTG) */
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetContext)
