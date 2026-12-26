@@ -1791,6 +1791,37 @@ GpuOff (
   Log (L"GPU: switched off for Windows (STATUS %x after %d polls)\n", R32 (PMU_BASE + G3D_PMU_STAT), i);
 }
 
+// Read only: how the display pipeline scans the framebuffer (for a direct-flip r8sgpu).
+// DECON0 0x19050000, DPP DMA channels 0x19041000 + n * 0x1000 (dpp@0x1909n000's second reg),
+// the DPU SysMMUs 0x19100000/0x19110000/0x19120000 (regs-decon.h / regs-dpp.h, cal_9830).
+STATIC
+VOID
+DpuDump (
+  VOID
+  )
+{
+  UINTN   D = 0x19050000, Dma;
+  UINT32  w, n;
+
+  // (The DPU SysMMUs are not read: their clock may be gated, and BASE_Y8 against the GOP
+  // framebuffer's address already says whether the DMA uses physical addresses.)
+  if (!MapIo (D, 0x2000, L"DECON0") || !MapIo (0x19041000, 0x7000, L"DPU DMA")) {
+    return;
+  }
+  Log (L"DPU: DECON0 GLOBAL %08x SHADOW_REQ %08x TRIG %08x TIMER %08x CLOCK %08x OUTFIFO %08x DATAPATH0 %08x DSIM %08x\n",
+       R32 (D + 0x0), R32 (D + 0x60), R32 (D + 0x70), R32 (D + 0x74), R32 (D + 0xF0), R32 (D + 0x120), R32 (D + 0x214), R32 (D + 0x250));
+  for (w = 0; w < 6; w++) {
+    Log (L"DPU: win%d CON0 %08x CON1 %08x START %08x END %08x\n", w,
+         R32 (D + 0x1000 + w * 0x30), R32 (D + 0x1004 + w * 0x30), R32 (D + 0x1008 + w * 0x30), R32 (D + 0x100C + w * 0x30));
+  }
+  for (n = 0; n < 7; n++) {
+    Dma = 0x19041000 + n * 0x1000;
+    Log (L"DPU: dma%d ENABLE %08x IN_CON %08x SRC_SIZE %08x SRC_OFF %08x IMG_SIZE %08x BASE_Y8 %08x (shadow %08x)\n", n,
+         R32 (Dma + 0x0), R32 (Dma + 0x8), R32 (Dma + 0x10), R32 (Dma + 0x14), R32 (Dma + 0x18), R32 (Dma + 0x40), R32 (Dma + 0x840));
+  }
+  Log (L"DPU: the UEFI framebuffer (\"Display Reserved\") is at f1000000\n");
+}
+
 // TRUE when the G3D domain is on, the GPU's registers are reachable and GPU_ID looks like a Mali.
 STATIC
 BOOLEAN
@@ -2425,6 +2456,9 @@ R8sProbeMain (
     }
   } else if ((AsciiStrStr (Mode, "boot") != NULL) && (AsciiStrStr (Mode, "gpu") == NULL)) {
     GpuClockLog ();                     // read only: what the bootloader left the GPU at
+  }
+  if ((AsciiStrStr (Mode, "boot") != NULL) || (AsciiStrStr (Mode, "dpu") != NULL)) {
+    DpuDump ();                         // read only: the display pipeline, for direct flips
   }
   if ((AsciiStrStr (Mode, "gpu") != NULL) && (AsciiStrStr (Mode, "nogpu") == NULL)) {
     // "gputest" (once) or "... gpu" in the boot mode: G3D domain on and left on for Windows' r8sgpu.
