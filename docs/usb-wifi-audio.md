@@ -341,3 +341,12 @@ the child's interrupt that clears the DesignWare MSI status and Samsung's ELBI p
 PCW0 `_CCA 0`, Windows connected to WPA2 Wi-Fi with internet. The last missing piece was cache
 coherency: without `_CCA` Windows treated the PCIe DMA as coherent and the WPA key exchange
 timed out (576 bytes received vs 57 KB sent).
+
+**USB host works (2026-12-26, tested on the phone):** keyboard behind a USB 2.0 hub in Windows.
+What it took, compared against Linux's registers in TWRP with the same hub working
+(Dump-UsbTwrp.ps1): GUSB2PHYCFG 8-bit UTMI (0x00102540; we had Mu's 16-bit device-mode
+setting: code 43 on every control transfer), GUCTL/GUCTL1/GSBUSCFG0/1/GCTL as Linux, and
+GFLADJ for the 20 MHz reference clock (240MHZ_DECR 12, REFCLK_LPM_SEL; without it the hub
+enumerated but nothing behind it, its status-change endpoint being periodic). Power: hubs
+aren't seen by the MAX77705 CC logic, so r8sbatt's ForceOtg (S:\otgon.cmd) supplies 5 V
+whenever no charger/PC is attached. USB 3 SuperSpeed is held off (PIPE3 PHY in reset).
