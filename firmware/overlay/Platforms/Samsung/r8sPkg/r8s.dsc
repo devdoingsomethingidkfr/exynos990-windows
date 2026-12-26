@@ -89,6 +89,7 @@
   #
   r8sPkg/Drivers/UsbHostDxe/UsbHostDxe.inf
   r8sPkg/Drivers/R8sParkDxe/R8sParkDxe.inf
+  r8sPkg/Drivers/R8sAcpmSpeedyDxe/R8sAcpmSpeedyDxe.inf
   r8sPkg/Applications/R8sDiag/R8sDiag.inf
   r8sPkg/Applications/R8sTrace/R8sTrace.inf
   r8sPkg/Applications/R8sProbe/R8sProbe.inf

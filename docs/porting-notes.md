@@ -77,3 +77,10 @@ RAM on this unit: `0x80000000-0xBAAFFFFF`, `0xC1200000-0xDFFFFFFF`,
 - Display in Windows is the UEFI framebuffer only (no DECON driver).
 - No Windows UFS driver for S5E9830 exists; full Windows can't see its own
   disk after ExitBootServices. See `driver-plan.md`.
+
+### PmicDxe back, through ACPM (2026-12-26)
+`R8sAcpmSpeedyDxe` replaces `SpeedyDxe`: it installs the same SPEEDY protocol but sends each
+register access to the ACPM co-processor (IPC channel 2, the acpm_mfd protocol Linux uses on
+this firmware), which owns the PMIC bus on bit-24 bootloaders. PmicDxe runs unchanged on it.
+Without the ACPM channel every call fails at once (EFI_NOT_READY), so it can't hang the boot.
+The APM mailbox (0x15900000) is now in the memory map.

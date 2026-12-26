@@ -1,0 +1,34 @@
+## @file
+#  r8s-woa: SPEEDY protocol through the ACPM co-processor (replaces SpeedyDxe, so PmicDxe
+#  works on bootloaders where ACPM owns the PMIC bus). See R8sAcpmSpeedyDxe.c.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = R8sAcpmSpeedyDxe
+  FILE_GUID                      = 4E2B91C7-6A0D-4F38-9B15-D7C3A86E20F4
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = R8sAcpmSpeedyDxeInitialize
+
+[Sources]
+  R8sAcpmSpeedyDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  SamsungPkg/SamsungPkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  BaseLib
+  DebugLib
+  IoLib
+
+[Protocols]
+  gEfiSpeedyProtocolGuid
+
+[Depex]
+  TRUE

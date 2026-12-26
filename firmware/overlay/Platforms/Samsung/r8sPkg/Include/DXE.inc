@@ -25,12 +25,12 @@
   INF SamsungPkg/Drivers/ChipInfoDxe/ChipInfoDxe.inf
   INF SamsungPkg/Drivers/GpioDxe/GpioDxe.inf
   INF SamsungPkg/Drivers/UsiDxe/UsiDxe.inf
-  INF SamsungPkg/Drivers/SpeedyDxe/SpeedyDxe.inf
+  # r8s-woa: SPEEDY through the ACPM co-processor instead of the bus itself (ACPM owns
+  # the PMIC bus on bit-24 bootloaders; SpeedyDxe's transfers never completed).
+  INF r8sPkg/Drivers/R8sAcpmSpeedyDxe/R8sAcpmSpeedyDxe.inf
   INF SamsungPkg/Drivers/HsI2cDxe/HsI2cDxe.inf
-  # r8s-woa: PmicDxe removed. On bit-24 bootloaders its SPEEDY writes to the
-  # PMIC never complete and the boot hangs (confirmed on hardware, r8sios test G).
-  # It only enables two PMIC protection features; boot works without it.
-  #INF SamsungPkg/Drivers/PmicDxe/PmicDxe.inf
+  # r8s-woa: PmicDxe back, on R8sAcpmSpeedyDxe (it hung on SpeedyDxe: bit-24 bootloaders).
+  INF SamsungPkg/Drivers/PmicDxe/PmicDxe.inf
 
   # r8s-woa: storage stack from x1s (UFS + microSD)
   INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
