@@ -120,7 +120,9 @@ Project Silicium / Mu-Silicium (Robotix22, halal-beef, Sota4Ever and
 contributors) for the UEFI and the r8s/x1s packages; ntdev / ntdevlabs for the
 exynos9810-woa structure and installer flow; ilyatbn for exynos-woa; Denzeel
 Oliva (Sota4Ever) for the mainline r8s device tree; Microsoft Project Mu;
-WOA-Project. See [NOTICE](NOTICE).
+WOA-Project; [halal-beef](https://github.com/halal-beef) for Mu-Silicium work on
+Exynos devices and [fixgpt](https://github.com/halal-beef/fixgpt) (Samsung's GPT header,
+which Windows rejects; r8sufs corrects it as it is read). See [NOTICE](NOTICE).
 
 ## License
 
