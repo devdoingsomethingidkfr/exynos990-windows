@@ -10,7 +10,8 @@
   - Drivers: Push-Drivers.ps1 (<work folder>\drivers to the esp, with an installer).
   Then in Windows, as Administrator:  mountvol S: /S   and   S:\r8s-install-drivers.cmd
 #>
-param([switch]$NoDrivers, [switch]$NoUefi, [switch]$EightCores, [switch]$Reboot)
+param([switch]$NoDrivers, [switch]$NoUefi, [switch]$EightCores, [switch]$Reboot,
+      [string]$Image)   # another UEFI image to boot instead (e.g. D:\woa\Mu-x1s\Mu-x1s.img); plain Update-Phone puts ours back
 # -EightCores: the experimental 8-core UEFI (Mu-<device>-8cores.img) instead of the normal
 # 6-core one. Windows still bluescreens (0x3E) with it for now.
 . "$PSScriptRoot\Common.ps1"
@@ -20,7 +21,7 @@ $dual = Join-Path $script:DefaultDataDir "dualboot"
 
 if (-not $NoUefi) {
     $name = if ($EightCores) { "Mu-$($script:Device)-8cores.img" } else { "Mu-$($script:Device).img" }
-    $mu = "$script:DefaultDataDir\Mu-$($script:Device)-RELEASE\$name"
+    $mu = if ($Image) { $Image } else { "$script:DefaultDataDir\Mu-$($script:Device)-RELEASE\$name" }
     if (-not (Test-Path $mu)) { throw "No $mu." }
     Write-Host "UEFI: $mu ($((Get-Item $mu).LastWriteTime))"
     Copy-Item $mu (Join-Path $dual "Mu.img") -Force

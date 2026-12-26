@@ -21,12 +21,14 @@
 #>
 param(
     [string]$Device = "r8s",
+    [string]$Upstream,          # e.g. -Upstream x1s: plain Mu-Silicium image of that device (no r8s-woa changes), to <work folder>\Mu-<device>
+
     [ValidateSet("RELEASE", "DEBUG")][string]$Target = "RELEASE",
     [string]$Branch = "exynos990-s20"
 )
 $ErrorActionPreference = "Stop"
 $root = if ($env:WOA_ROOT) { $env:WOA_ROOT } else { "D:\woa" }
-$outWin = Join-Path $root "Mu-$Device-$Target"
+$outWin = if ($Upstream) { Join-Path $root "Mu-$Upstream" } else { Join-Path $root "Mu-$Device-$Target" }
 
 if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
     throw "WSL isn't installed. In an Administrator PowerShell run:  wsl --install -d Ubuntu-24.04  then restart and run this again."
@@ -71,6 +73,16 @@ fi
 export PATH=`$HOME/.local/bin:`$PATH
 export R8S_NO_NASM_EXTDEP=1      # build.sh drops the mu_nasm NuGet dependency (unused on AArch64)
 chmod +x firmware/tools/build.sh
+if [ -n "$Upstream" ]; then
+  [ -d `$HOME/r8s-work/Mu-Silicium/Platforms/Samsung/${Upstream}Pkg ] || { echo 'Run a normal build once first (it sets up Mu-Silicium)'; exit 1; }
+  echo '==> Building upstream $Upstream ($Target), unchanged Mu-Silicium'
+  cd `$HOME/r8s-work/Mu-Silicium
+  git checkout -q -- Platforms/Samsung/${Upstream}Pkg Silicium-ACPI/Platforms/Samsung/$Upstream 2>/dev/null || true
+  python3 build_uefi.py -d $Upstream -r $Target
+  cp -f Mu-$Upstream.img '$outWsl'/
+  ls -la '$outWsl'
+  exit 0
+fi
 ./firmware/tools/build.sh -d $Device -t $Target -w `$HOME/r8s-work `$DEPS
 touch `$HOME/.r8s-uefi-deps-done
 echo '==> Copying to $outWin'
