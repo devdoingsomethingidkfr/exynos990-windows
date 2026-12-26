@@ -78,6 +78,22 @@ try {
         [IO.File]::WriteAllText($nshLocal, (($new -join "`r`n").TrimEnd() + "`r`n"), [Text.Encoding]::ASCII)
         Invoke-Adb push $nshLocal /tmp/esp/startup.nsh | Out-Null
     }
+    if ($Mode -eq "boot") {
+        # Faster boot: no 2 s pause after saving the Windows log, no probe banner.
+        $nsh = [IO.File]::ReadAllText($nshLocal)
+        $fast = (($nsh -split "`r?`n") | Where-Object { $_ -notmatch '^\s*stall 2000000' -and $_ -notmatch 'echo "Wi-Fi probe' }) -join "`r`n"
+        if ($fast.TrimEnd() -ne $nsh.TrimEnd()) {
+            [IO.File]::WriteAllText($nshLocal, ($fast.TrimEnd() + "`r`n"), [Text.Encoding]::ASCII)
+            Invoke-Adb push $nshLocal /tmp/esp/startup.nsh | Out-Null
+            Write-Host "startup.nsh: removed the 2 s pause"
+        }
+        # The UEFI Shell without its 5 s "press ESC" countdown (built with PcdShellDefaultDelay 0).
+        $shell = "$script:DefaultDataDir\Mu-$($script:Device)-RELEASE\Shell.efi"
+        if (Test-Path $shell) {
+            Invoke-Adb push $shell /tmp/esp/EFI/Boot/bootaa64.efi | Out-Null
+            Write-Host "UEFI Shell updated (no 5 s countdown)"
+        }
+    }
     Remove-Item $nshLocal -ErrorAction SilentlyContinue
 
     $cfgLocal = Join-Path $env:TEMP "r8s-probe.cfg"

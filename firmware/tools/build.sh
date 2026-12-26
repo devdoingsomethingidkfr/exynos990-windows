@@ -112,6 +112,7 @@ ESP_NAME="esp-$DEVICE" "$ROOT/firmware/tools/make-esp.sh" "$SHELL_EFI" "$DIAG_EF
 
 # The Wi-Fi probe on its own too: Probe-Wifi.ps1 copies it to an ESP that predates it.
 [[ -f "$PROBE_EFI" ]] && cp "$PROBE_EFI" "$ROOT/out/R8sProbe.efi"
+[[ -f "$SHELL_EFI" ]] && cp "$SHELL_EFI" "$ROOT/out/Shell.efi"     # Probe-Wifi.ps1 -Mode boot updates the esp's Shell
 SUMS=("Mu-$DEVICE.img" "Mu-$DEVICE-8cores.img" "Mu-$DEVICE-odin.tar.md5" "esp-$DEVICE.img.gz")
 [[ -f "$ROOT/out/R8sProbe.efi" ]] && SUMS+=(R8sProbe.efi)
 (cd "$ROOT/out" && sha256sum "${SUMS[@]}" | tee SHA256SUMS)

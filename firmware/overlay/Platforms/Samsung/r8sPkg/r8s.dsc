@@ -111,4 +111,5 @@
       NULL|ShellPkg/Library/UefiShellDebug1CommandsLib/UefiShellDebug1CommandsLib.inf
     <PcdsFixedAtBuild>
       gEfiShellPkgTokenSpaceGuid.PcdShellLibAutoInitialize|FALSE
+      gEfiShellPkgTokenSpaceGuid.PcdShellDefaultDelay|0   # no 5 s "press ESC" before startup.nsh
   }

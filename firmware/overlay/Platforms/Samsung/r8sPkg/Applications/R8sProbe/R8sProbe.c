@@ -103,6 +103,9 @@
 STATIC EFI_FILE_PROTOCOL  *mRoot;
 STATIC BOOLEAN            mBootMode;     // "wifi boot": every boot, before Windows
 STATIC EFI_FILE_PROTOCOL  *mLog;
+STATIC BOOLEAN            mQuiet;        // "wifi boot": log to RAM, write once at the end
+STATIC CHAR8              mQuietBuf[32768];
+STATIC UINTN              mQuietLen;
 
 STATIC
 VOID
@@ -119,10 +122,19 @@ Log (
   VA_START (Args, Fmt);
   UnicodeVSPrint (Buf, sizeof (Buf), Fmt, Args);
   VA_END (Args);
+  UnicodeStrToAsciiStrS (Buf, Ascii, sizeof (Ascii));
+  Len = AsciiStrLen (Ascii);
+  if (mQuiet) {
+    // Every boot ("wifi boot"): nothing on screen, the log kept in RAM and written once at
+    // the end (printing to the screen and flushing the file per line was most of the time).
+    if (mQuietLen + Len < sizeof (mQuietBuf)) {
+      CopyMem (mQuietBuf + mQuietLen, Ascii, Len);
+      mQuietLen += Len;
+    }
+    return;
+  }
   Print (L"%s", Buf);
   if (mLog != NULL) {
-    UnicodeStrToAsciiStrS (Buf, Ascii, sizeof (Ascii));
-    Len = AsciiStrLen (Ascii);
     mLog->Write (mLog, &Len, Ascii);
     mLog->Flush (mLog);              // written line by line: a hang still leaves the log
   }
@@ -1165,6 +1177,10 @@ R8sProbeMain (
   OpenFiles (ImageHandle, Mode, sizeof (Mode));
   Wifi      = (AsciiStrnCmp (Mode, "wifi", 4) == 0);   // "wifi" (once) or "wifi boot" (every boot)
   mBootMode = (AsciiStrStr (Mode, "boot") != NULL);
+  mQuiet    = mBootMode && (AsciiStrStr (Mode, "verbose") == NULL);
+  if (mQuiet) {
+    Print (L"Wi-Fi: powering the chip ...\n");
+  }
   Log (L"=== r8s-woa Wi-Fi probe, mode '%a' ===\n", Mode[0] ? Mode : "acpm");
 
   if (!MapIo (APM_SRAM & ~0xFFFULL, 0x39000, L"APM SRAM") || !MapIo (APM_MAILBOX, 0x1000, L"APM mailbox") ||
@@ -1251,6 +1267,14 @@ R8sProbeMain (
 
 Done:
   Log (L"=== probe done ===\n");
+  if (mQuiet) {
+    UINTN  n = mQuietLen;
+
+    if (mLog != NULL) {
+      mLog->Write (mLog, &n, mQuietBuf);
+    }
+    Print (L"Wi-Fi: %a\n", (AsciiStrStr (mQuietBuf, "S2MPU: RAM granted") != NULL) ? "ready" : "failed (see r8s-probe.txt)");
+  }
   if (mLog != NULL) {
     mLog->Close (mLog);
   }
