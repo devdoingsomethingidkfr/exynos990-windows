@@ -193,17 +193,24 @@ static PUCHAR ScanMapResource(MW_ADAPTER *A, ULONG Address, ULONG Length)
     return NULL;
 }
 
-static BOOLEAN ScanSetBase(MW_ADAPTER *A, ULONG Address)
+/* Wait FALSE: a flip, as Jesvi-iOS's flipNow(): the base, then a shadow update of the global
+ * set and the window, and back; DECON takes it at the next TE (command mode). Flips come at a
+ * raised IRQL, where the first version's wait was 40 x 50 us = 2 ms against the 7 ms R8sProbe
+ * measured: a flip "failed" and ScanOut turned itself off after 4 (log 20261226-211257). The
+ * next flip checks this one landed (MwScanFlip). Wait TRUE (back to the UEFI framebuffer before
+ * a slot is freed): waits for the latch, up to 40 ms. */
+static BOOLEAN ScanSetBase(MW_ADAPTER *A, ULONG Address, BOOLEAN Wait)
 {
-    /* As Jesvi-iOS's flipNow(): the base, then a shadow update of the global set and the
-     * window; DECON takes it at the next TE (command mode), within a frame. */
     KeMemoryBarrier();
     ScanWrite(A->ScanDma, DMA_BASE, Address);
     ScanWrite(A->ScanDecon, DECON_UPDATE, ScanRead(A->ScanDecon, DECON_UPDATE) | DECON_UPDATE_WINDOW5);
-    for (ULONG i = 0; i < 40; i++) {
+    if (!Wait)
+        return TRUE;
+    BOOLEAN passive = KeGetCurrentIrql() <= APC_LEVEL;
+    for (ULONG i = 0; i < (passive ? 40u : 800u); i++) {
         if (ScanRead(A->ScanDma, DMA_SHADOW_BASE) == Address)
             return TRUE;
-        if (KeGetCurrentIrql() <= APC_LEVEL) {
+        if (passive) {
             LARGE_INTEGER ms;
             ms.QuadPart = -10000;
             KeDelayExecutionThread(KernelMode, FALSE, &ms);
@@ -232,7 +239,7 @@ static void ScanShowGop(MW_ADAPTER *A)
 {
     if (!A->ScanPaging)
         return;
-    if (ScanSetBase(A, SCAN_GOP)) {
+    if (ScanSetBase(A, SCAN_GOP, KeGetCurrentIrql() <= APC_LEVEL)) {
         ScanRecordRetirement(A);
         A->ScanShowing = FALSE;
         A->ScanCurrentIova = 0;
@@ -432,19 +439,20 @@ BOOLEAN MwScanFlip(MW_ADAPTER *A, struct _MW_ALLOCATION *P)
     BOOLEAN shown = FALSE;
     if (A->SourceVisible && MwScanWhy(A, P) == 0) {
         ULONG address = P->ScanIova;
+        /* the last flip should have landed by now (one TE, ~16 ms): count the late ones
+         * (ScanFaults, the address in ScanFaultAddr); nothing is turned off for them */
+        ULONG latched = ScanRead(A->ScanDma, DMA_SHADOW_BASE);
+        if (A->ScanCurrentIova != 0 && latched != A->ScanCurrentIova) {
+            A->ScanFaults++;
+            A->ScanFaultAddr = latched;
+        }
         if (address != A->ScanCurrentIova)
             ScanRecordRetirement(A);
         A->ScanCurrentIova = address;
-        shown = ScanSetBase(A, address);
+        shown = ScanSetBase(A, address, FALSE);
         A->ScanShowing = TRUE;
         P->ScanLastUse = KeQueryInterruptTime();
-        if (shown) {
-            A->ScanFlips++;
-        } else {
-            A->ScanOn = 0;
-            A->ScanAutoOff++;
-            ScanShowGop(A);
-        }
+        A->ScanFlips++;
     }
     ScanUnlock(A);
     return shown;

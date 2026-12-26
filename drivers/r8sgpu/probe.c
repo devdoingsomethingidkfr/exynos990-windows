@@ -660,6 +660,21 @@ static void WatchdogTick(MW_WATCHDOG *W, ULONG Seconds)
             PutDword(key, L"Wd_JobUsAvg", (A->JobsDone + A->JobsFailed) ? (ULONG)(A->JobTicks / (A->JobsDone + A->JobsFailed) * 1000000ULL / A->PerfHz) : 0);
             PutDword(key, L"Wd_JobUsMax", (ULONG)(A->JobMaxTicks * 1000000ULL / A->PerfHz));
         }
+        /* r8s ScanOut: primaries put in contiguous slots, refused, no slot free, flips scanned
+         * out, flips left to the copy and why, late latches (ScanFaults) and back-to-UEFI-fb */
+        PutDword(key, L"Wd_ScanMaps", A->ScanMaps);
+        PutDword(key, L"Wd_ScanMismatch", A->ScanMismatch);
+        PutDword(key, L"Wd_ScanNoSlot", A->ScanNoSlot);
+        PutDword(key, L"Wd_ScanLate", A->ScanFaults);
+        PutDword(key, L"Wd_ScanLateAddr", A->ScanFaultAddr);
+        PutDword(key, L"Wd_ScanToFbs", A->ScanToFbs);
+        PutDword(key, L"Wd_ScanAutoOff", A->ScanAutoOff);
+        PutDword(key, L"Wd_ScanOn", (ULONG)A->ScanOn);
+        PutDword(key, L"Wd_FlipsScanned", A->FlipsScanned);
+        PutDword(key, L"Wd_WhyScanOff", A->WhyScanOff);
+        PutDword(key, L"Wd_WhyNotMapped", A->WhyNotMapped);
+        PutDword(key, L"Wd_WhyRotated", A->WhyRotated);
+        PutDword(key, L"Wd_ScanLastRefusedWH", (A->ScanLastW << 16) | (A->ScanLastH & 0xFFFF));
         // Keep the most recent active interval for offline inspection.
         if (W->SampleTime == 0) {
             PutDword(key, L"Wd_ScanSampleMs", 0);
