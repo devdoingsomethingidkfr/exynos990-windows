@@ -30,7 +30,7 @@
   this was added; this script adds the lines to an older one).
 #>
 param(
-    [ValidateSet("acpm", "wifi", "boot", "usbtest", "sndtest", "gputest", "camtest")][string]$Mode = "acpm",
+    [ValidateSet("acpm", "wifi", "boot", "usbtest", "sndtest", "gputest", "camtest", "dputest")][string]$Mode = "acpm",
     [switch]$Gpu,       # with -Mode boot: also power the GPU on every boot (for r8sgpu.sys)
     [switch]$NoGpu,     # with -Mode boot: switch the GPU off so Windows doesn't load r8sgpu (rescue)
     [ValidateSet("0", "1", "2", "3", "nomclk", "vset", "slow", "keep", "scan")][string[]]$CamOpts = @(),  # camtest variants (docs/camera.md)

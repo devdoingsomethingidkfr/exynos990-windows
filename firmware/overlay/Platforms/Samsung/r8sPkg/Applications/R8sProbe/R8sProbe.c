@@ -1822,6 +1822,57 @@ DpuDump (
   Log (L"DPU: the UEFI framebuffer (\"Display Reserved\") is at f1000000\n");
 }
 
+// "dputest" (once): can the display show a buffer of ours without a CPU copy? A colour-bar
+// buffer below 4 GB goes into DPP DMA channel 0's BASE_Y8 (the channel set up for 1080x2400),
+// latched (1) by DECON0's shadow update request, then (2) with IDMA_SFR_UPDATE_FORCE; 4 s each,
+// then the UEFI framebuffer (f1000000) goes back the same ways. What the screen showed at each
+// step tells whether r8sgpu can flip by changing one register.
+STATIC
+VOID
+DpuTest (
+  VOID
+  )
+{
+  UINTN                 D = 0x19050000, Dma = 0x19041000;
+  EFI_PHYSICAL_ADDRESS  Buf = 0xFFFFFFFF;
+  UINT32                *P, x, y, c, Pages = EFI_SIZE_TO_PAGES (1080 * 2400 * 4);
+
+  DpuDump ();
+  if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, Pages, &Buf))) {
+    Log (L"dputest: no memory below 4 GB\n");
+    return;
+  }
+  P = (UINT32 *)(UINTN)Buf;
+  for (y = 0; y < 2400; y++) {
+    c = (y < 800) ? 0xFFFF0000 : (y < 1600) ? 0xFF00FF00 : 0xFF0000FF;     // red, green, blue bands
+    for (x = 0; x < 1080; x++) {
+      P[y * 1080 + x] = ((x / 60 + y / 60) & 1) ? c : 0xFFFFFFFF;           // with a white checker
+    }
+  }
+  WriteBackDataCacheRange (P, 1080 * 2400 * 4);
+  Log (L"dputest: colour bars at %lx\n", Buf);
+
+  W32 (Dma + 0x40, (UINT32)Buf);
+  W32 (D + 0x60, 0x8000003F);                 // SHADOW_REG_UPDATE_REQ: global + all windows
+  gBS->Stall (100000);
+  Log (L"dputest step 1 (shadow request): BASE_Y8 %08x shadow %08x SHADOW_REQ %08x - colour bars on screen?\n",
+       R32 (Dma + 0x40), R32 (Dma + 0x840), R32 (D + 0x60));
+  gBS->Stall (4000000);
+
+  SET32 (Dma + 0x0, BIT4);                    // IDMA_SFR_UPDATE_FORCE
+  gBS->Stall (100000);
+  Log (L"dputest step 2 (update force): ENABLE %08x BASE_Y8 %08x shadow %08x\n", R32 (Dma + 0x0), R32 (Dma + 0x40), R32 (Dma + 0x840));
+  gBS->Stall (4000000);
+
+  W32 (Dma + 0x40, 0xF1000000);
+  W32 (D + 0x60, 0x8000003F);
+  SET32 (Dma + 0x0, BIT4);
+  gBS->Stall (100000);
+  Log (L"dputest step 3 (back to f1000000): BASE_Y8 %08x shadow %08x\n", R32 (Dma + 0x40), R32 (Dma + 0x840));
+  gBS->Stall (1000000);
+  gBS->FreePages (Buf, Pages);
+}
+
 // TRUE when the G3D domain is on, the GPU's registers are reachable and GPU_ID looks like a Mali.
 STATIC
 BOOLEAN
@@ -2456,6 +2507,11 @@ R8sProbeMain (
     }
   } else if ((AsciiStrStr (Mode, "boot") != NULL) && (AsciiStrStr (Mode, "gpu") == NULL)) {
     GpuClockLog ();                     // read only: what the bootloader left the GPU at
+  }
+  if (AsciiStrStr (Mode, "dputest") != NULL) {
+    Log (L"--- display direct-flip test ---\n");
+    DpuTest ();
+    goto Done;
   }
   if ((AsciiStrStr (Mode, "boot") != NULL) || (AsciiStrStr (Mode, "dpu") != NULL)) {
     DpuDump ();                         // read only: the display pipeline, for direct flips
