@@ -164,6 +164,11 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "SAMSUN", "S5E9830 ", 4)
         {
             Name (_HID, "RWOA0008")
             Name (_UID, 0)
+            // The Wi-Fi chip's DMA is not cache coherent on the Exynos 990 (Jesvi-iOS maps its
+            // DMA pool non-cacheable). Without _CCA Windows assumed coherent: Qualcomm's driver
+            // read stale rings and packets (Wi-Fi associated, the WPA key exchange then failed).
+            // The child's DMA adapter comes from this device (r8spcie forwards GetDmaAdapter).
+            Name (_CCA, 0)
 
             // r8spcie only reads CFG0 when R8sProbe ("wifi boot") brought the link up on
             // this boot (UEFI variable R8sPcieUp); otherwise it leaves the hardware alone.
