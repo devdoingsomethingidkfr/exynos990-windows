@@ -81,13 +81,13 @@ if [ -n "$Upstream" ]; then
   python3 build_uefi.py -d $Upstream -r $Target
   cp -f Mu-$Upstream.img '$outWsl'/
   ls -la '$outWsl'
-  exit 0
-fi
+else
 ./firmware/tools/build.sh -d $Device -t $Target -w `$HOME/r8s-work `$DEPS
 touch `$HOME/.r8s-uefi-deps-done
 echo '==> Copying to $outWin'
 cp -f out/* '$outWsl'/
 ls -la '$outWsl'
+fi
 "@ -replace "`r", ""
 
 # Run it from a file (LF endings): long multi-line arguments don't pass through wsl.exe well.
