@@ -653,6 +653,13 @@ static void WatchdogTick(MW_WATCHDOG *W, ULONG Seconds)
         WCHAR lastText[160];
 
         PutDword(key, L"Wd_Seconds", Seconds);
+        /* r8s: what a flip costs (the CPU copy into the framebuffer), microseconds. */
+        if (A->PerfHz != 0) {
+            PutDword(key, L"Wd_FlipCopyUsAvg", A->FlipCopies ? (ULONG)(A->FlipCopyTicks / A->FlipCopies * 1000000ULL / A->PerfHz) : 0);
+            PutDword(key, L"Wd_FlipCopyUsMax", (ULONG)(A->FlipCopyMaxTicks * 1000000ULL / A->PerfHz));
+            PutDword(key, L"Wd_JobUsAvg", (A->JobsDone + A->JobsFailed) ? (ULONG)(A->JobTicks / (A->JobsDone + A->JobsFailed) * 1000000ULL / A->PerfHz) : 0);
+            PutDword(key, L"Wd_JobUsMax", (ULONG)(A->JobMaxTicks * 1000000ULL / A->PerfHz));
+        }
         // Keep the most recent active interval for offline inspection.
         if (W->SampleTime == 0) {
             PutDword(key, L"Wd_ScanSampleMs", 0);

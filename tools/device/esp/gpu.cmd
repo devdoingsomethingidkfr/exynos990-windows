@@ -15,4 +15,6 @@ echo === dxdiag-style adapter info === >> %O%
 powershell -NoProfile -Command "Get-CimInstance Win32_VideoController | Format-List Name,Status,DriverVersion,AdapterRAM,CurrentHorizontalResolution,CurrentVerticalResolution,CurrentRefreshRate" >> %O% 2>&1
 echo === display / dxgkrnl events === >> %O%
 wevtutil qe System /q:"*[System[Provider[@Name='Display' or @Name='Microsoft-Windows-DxgKrnl' or @Name='Microsoft-Windows-Kernel-PnP']]]" /c:40 /rd:true /f:text >> %O% 2>&1
+copy /y C:\Windows\System32\drivers\dxgmms2.sys S:\r8s-dxgmms2.sys >nul
+copy /y C:\Windows\System32\drivers\dxgkrnl.sys S:\r8s-dxgkrnl.sys >nul
 echo Saved %O%. Next: TWRP, then Pull-Logs.ps1 on the PC.
