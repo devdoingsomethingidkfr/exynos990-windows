@@ -761,7 +761,6 @@ Return Value:
     // Install wave+topology filters for capture devices
     //
     // r8saudio: not installed (the sample's capture endpoint is a tone generator; the microphone comes later)
-    UNREFERENCED_PARAMETER(InstallAllCaptureFilters);
 
 Exit:
 
