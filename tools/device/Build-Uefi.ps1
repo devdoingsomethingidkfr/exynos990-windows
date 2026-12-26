@@ -43,6 +43,10 @@ if (-not $distro) {
 New-Item -ItemType Directory -Force $outWin | Out-Null
 $outWsl = (& wsl.exe -d $distro -- wslpath -a ($outWin -replace '\\', '/')).Trim()
 
+# Our boot logo, if there is one (<work folder>\logo\BootLogo.bmp, 8-bit BMP).
+$logoWin = Join-Path $root "logo\BootLogo.bmp"
+$logoWsl = if (Test-Path $logoWin) { (& wsl.exe -d $distro -- wslpath -a ($logoWin -replace '\\', '/')).Trim() } else { "" }
+
 $script = @"
 set -euo pipefail
 REPO=`$HOME/exynos990-windows
@@ -71,13 +75,14 @@ if [ ! -f `$HOME/.r8s-mono-certs ]; then
   touch `$HOME/.r8s-mono-certs
 fi
 export PATH=`$HOME/.local/bin:`$PATH
+export R8S_LOGO='$logoWsl'       # boot logo (empty = Mu-Silicium's)
 export R8S_NO_NASM_EXTDEP=1      # build.sh drops the mu_nasm NuGet dependency (unused on AArch64)
 chmod +x firmware/tools/build.sh
 if [ -n "$Upstream" ]; then
   [ -d `$HOME/r8s-work/Mu-Silicium/Platforms/Samsung/${Upstream}Pkg ] || { echo 'Run a normal build once first (it sets up Mu-Silicium)'; exit 1; }
   echo '==> Building upstream $Upstream ($Target), unchanged Mu-Silicium'
   cd `$HOME/r8s-work/Mu-Silicium
-  git checkout -q -- Platforms/Samsung/${Upstream}Pkg Silicium-ACPI/Platforms/Samsung/$Upstream 2>/dev/null || true
+  git checkout -q -- Platforms/Samsung/${Upstream}Pkg Silicium-ACPI/Platforms/Samsung/$Upstream Silicon/Silicium/SiliciumPkg/Include/Resources/BootLogo.bmp 2>/dev/null || true
   python3 build_uefi.py -d $Upstream -r $Target
   cp -f Mu-$Upstream.img '$outWsl'/
   ls -la '$outWsl'

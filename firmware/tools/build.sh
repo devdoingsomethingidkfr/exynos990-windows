@@ -61,6 +61,16 @@ git -C "$MU/Silicium-ACPI" clean -fdq
 echo "==> Applying the overlay"
 cp -r "$ROOT/firmware/overlay/." "$MU/"
 
+# Boot logo: R8S_LOGO (a BMP, e.g. the Project Pentagon logo from <work folder>\logo, passed by
+# Build-Uefi.ps1) replaces Mu-Silicium's; without it the upstream logo is put back.
+LOGO_DST="$MU/Silicon/Silicium/SiliciumPkg/Include/Resources/BootLogo.bmp"
+if [[ -n "${R8S_LOGO:-}" && -f "$R8S_LOGO" ]]; then
+  echo "==> Boot logo: $R8S_LOGO"
+  cp -f "$R8S_LOGO" "$LOGO_DST"
+else
+  git -C "$MU" checkout -- Silicon/Silicium/SiliciumPkg/Include/Resources/BootLogo.bmp 2>/dev/null || true
+fi
+
 echo "==> Generating $DEVICE from r8s"
 python3 "$ROOT/firmware/tools/gen-device.py" "$MU" "$DEVICE"
 
