@@ -644,6 +644,10 @@ PcieTrain (
 
 extern UINT64  R8sHvc (UINT64 Function, UINT64 A1, UINT64 A2, UINT64 A3, UINT64 A4);
 
+// S2MPU instance the grants go to: index in the DT's s2mpu instance-names (hsi0 23 = USB,
+// hsi1 24 = PCIe) | VID << 16.
+STATIC UINT64  mS2mpuId = S2MPU_HSI1;
+
 // Grant [Base, Base + Size) granule by granule. Returns the number refused; *First = first answer.
 STATIC
 UINT32
@@ -658,7 +662,7 @@ S2mpuGrant (
 
   *First = 0;
   for (At = Base & ~(S2MPU_GRANULE - 1); At < Base + Size; At += S2MPU_GRANULE) {
-    Ret = R8sHvc (HVC_S2MPU_GRANT, S2MPU_HSI1, At, S2MPU_GRANULE, S2MPU_RW);
+    Ret = R8sHvc (HVC_S2MPU_GRANT, mS2mpuId, At, S2MPU_GRANULE, S2MPU_RW);
     if (Ret != 0) {
       if (Refused++ == 0) {
         *First = Ret;
@@ -677,7 +681,8 @@ S2mpuGrant (
 STATIC
 VOID
 S2mpuGrantRam (
-  VOID
+  IN UINT64        Id,
+  IN CONST CHAR16  *Block
   )
 {
   EFI_MEMORY_DESCRIPTOR  *Map = NULL, *D;
@@ -686,6 +691,7 @@ S2mpuGrantRam (
   UINT64                 Bytes = 0, First = 0, F;
   EFI_STATUS             Status;
 
+  mS2mpuId = Id;
   Status = gBS->GetMemoryMap (&Size, Map, &Key, &DescSize, &DescVer);
   if (Status != EFI_BUFFER_TOO_SMALL) {
     Log (L"  S2MPU: no memory map (%r)\n", Status);
@@ -712,8 +718,9 @@ S2mpuGrantRam (
     Ranges++;
   }
   FreePool (Map);
-  Log (L"  S2MPU: RAM granted to the PCIe block: %u ranges, %lu MB, %u granules refused (first answer %lx)\n",
-       Ranges, RShiftU64 (Bytes, 20), Refused, First);
+  Log (L"  S2MPU: RAM granted to the %s block: %u ranges, %lu MB, %u granules refused (first answer %lx)\n",
+       Block, Ranges, RShiftU64 (Bytes, 20), Refused, First);
+  mS2mpuId = S2MPU_HSI1;
 }
 
 //
@@ -909,7 +916,10 @@ PcieMsiSetupAndTest (
   if (mBootMode) {
     // Every boot: no test loads (Qualcomm's driver loads the firmware itself); just make the
     // RAM reachable for the chip.
-    S2mpuGrantRam ();
+    S2mpuGrantRam (S2MPU_HSI1, L"PCIe");
+    // USB (DWC3, HSI0) is behind its own S2MPU: Windows' xHCI saw the device connect but
+    // every control transfer failed (code 43), as Wi-Fi's DMA did before its grant.
+    S2mpuGrantRam ((1ULL << 16) | 23, L"USB (HSI0)");
   } else if ((Bhi != 0) && (Bhi + 0x40 <= BarSize)) {
     // All three always: the chip also raises vector 0 to report a failed load, so an MSI
     // alone doesn't mean success (first run stopped after A because of that).
