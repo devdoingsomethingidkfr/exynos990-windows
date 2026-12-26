@@ -9,6 +9,9 @@
 
     -Mode acpm   (default) read only: the ACPM co-processor's IPC channels and the Wi-Fi
                  supply's PMIC registers, read through ACPM. Nothing is switched on.
+    -Mode gputest  once: the GPU's power domain on, its clock set through ACPM, the
+                 Mali-G77's ID registers logged. Windows then boots with the GPU on.
+    -Mode boot -Gpu  the normal every-boot mode plus the GPU power-on (needed by r8sgpu.sys).
     -Mode wifi   also switches the Wi-Fi chip's 0.95 V supply on (through ACPM), raises
                  WLAN_EN, brings up PCIe channel 0 and reads the chip's PCI IDs.
 
@@ -20,7 +23,8 @@
   this was added; this script adds the lines to an older one).
 #>
 param(
-    [ValidateSet("acpm", "wifi", "boot", "usbtest", "sndtest")][string]$Mode = "acpm",
+    [ValidateSet("acpm", "wifi", "boot", "usbtest", "sndtest", "gputest")][string]$Mode = "acpm",
+    [switch]$Gpu,       # with -Mode boot: also power the GPU on every boot (for r8sgpu.sys)
     [switch]$Off,       # remove the cfg (stops "boot" mode)
     [string]$Probe = "",
     [switch]$Reboot
@@ -97,7 +101,7 @@ try {
     Remove-Item $nshLocal -ErrorAction SilentlyContinue
 
     $cfgLocal = Join-Path $env:TEMP "r8s-probe.cfg"
-    $text = if ($Mode -eq "boot") { "wifi boot" } else { $Mode }
+    $text = if ($Mode -eq "boot") { if ($Gpu) { "wifi boot gpu" } else { "wifi boot" } } else { $Mode }
     [IO.File]::WriteAllText($cfgLocal, $text, [Text.Encoding]::ASCII)
     Invoke-Adb push $cfgLocal /tmp/esp/r8s-probe.cfg | Out-Null
     Remove-Item $cfgLocal

@@ -28,7 +28,7 @@ jobs:
       - name: Build the drivers (Release|ARM64)
         shell: pwsh
         run: |
-          foreach ($p in "r8slog", "r8stouch", "r8sufs", "r8skeys", "r8sbatt", "r8spcie", "r8saudio") {
+          foreach ($p in "r8slog", "r8stouch", "r8sufs", "r8skeys", "r8sbatt", "r8spcie", "r8saudio", "r8sgpu") {
             & $env:MSBUILD drivers\$p\$p.vcxproj /p:Configuration=Release /p:Platform=ARM64 /v:m /nologo
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
@@ -37,6 +37,19 @@ jobs:
           Get-ChildItem out\drivers -Directory | ForEach-Object {
             Get-ChildItem $_.FullName -Directory | Remove-Item -Recurse -Force }
           Get-ChildItem -Recurse out | ForEach-Object { $_.FullName }
+
+      - name: Add the Mesa Panfrost UMD to the r8sgpu package
+        shell: pwsh
+        run: |
+          # Mesa (MIT) built by gahingwoo/wddm-mali-g52, from the woa-rockchip 0.6.3 driver package:
+          # the release closest to the Sexynos-WOA KMD r8sgpu is ported from (same names, ABI 1).
+          $zip = "$env:RUNNER_TEMP\rk.zip"
+          Invoke-WebRequest https://github.com/gahingwoo/woa-rockchip/releases/download/0.6.3/rk3576-drivers-arm64-0.6.3.zip -OutFile $zip
+          Expand-Archive $zip "$env:RUNNER_TEMP\rk" -Force
+          foreach ($n in "maliumd_fwd.dll", "maliumd_arm64.dll", "maliumd_x64.dll", "maliumd_x86.dll") {
+            Copy-Item "$env:RUNNER_TEMP\rk\rk3576-drivers\drivers\maliwddm\$n" out\drivers\r8sgpu\
+          }
+          Get-ChildItem out\drivers\r8sgpu | ForEach-Object { "{0,10}  {1}" -f $_.Length, $_.Name }
 
       - name: Test-sign the drivers
         shell: pwsh

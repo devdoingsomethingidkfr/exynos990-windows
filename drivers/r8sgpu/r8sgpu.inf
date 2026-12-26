@@ -1,0 +1,112 @@
+;
+; r8sgpu.inf - WDDM 2.0/1.3 display/render miniport for the Galaxy S20 FE (r8s):
+; Exynos 990 Mali-G77 MP11 (ACPI\RWOA000A, GPU0 in the DSDT, present only when the
+; UEFI powered the GPU). Ported from Sexynos-WOA's r8sgpu (GPL-2.0),
+; itself from gahingwoo's wddm-mali-g52.
+;
+; User-mode driver: Mesa d3d10umd on Panfrost (maliumd.dll ARM64X forwarder +
+; maliumd_arm64.dll / maliumd_x64.dll / maliumd_x86.dll) from wddm-mali-g52.
+;
+; SPDX-License-Identifier: GPL-2.0
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+DriverVer   = 12/26/2026,0.1.0.0
+CatalogFile = r8sgpu.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir   = 13
+MW_UmdFiles      = 11 ; System32
+MW_UmdWowFiles   = 10,SysWOW64
+MW_UmdStoreFiles = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+r8sgpu.sys = 1
+maliumd_fwd.dll        = 1
+maliumd_arm64.dll      = 1
+maliumd_x64.dll        = 1
+maliumd_x86.dll        = 1
+
+[Manufacturer]
+%ProviderName% = Standard,NTARM64.10.0...16299,NTARM64.10.0...22000
+
+[Standard.NTARM64.10.0...22000]
+%MW.DeviceDesc% = MW_Inst,ACPI\RWOA000A
+
+[Standard.NTARM64.10.0...16299]
+%MW.DeviceDesc% = MW_Inst_Win10,ACPI\RWOA000A
+
+[MW_Inst]
+FeatureScore = F9
+CopyFiles = MW_CopyFiles, MW_UmdFiles, MW_UmdWowFiles
+AddReg = MW_Settings, MW_Settings_Common
+
+[MW_Inst_Win10]
+FeatureScore = F9
+CopyFiles = MW_CopyFiles, MW_UmdStoreFiles
+AddReg = MW_Settings_Common, MW_Settings_Win10
+
+[MW_UmdStoreFiles]
+maliumd_arm64.dll
+maliumd_x86.dll
+
+[MW_CopyFiles]
+r8sgpu.sys
+
+[MW_UmdFiles]
+maliumd.dll,maliumd_fwd.dll,,0x00004000
+maliumd_arm64.dll,,,0x00004000
+maliumd_x64.dll,,,0x00004000
+
+[MW_UmdFiles.security]
+"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;BU)(A;;GRGX;;;AC)(A;;GRGX;;;S-1-15-2-2)"
+
+[MW_UmdWowFiles]
+maliumd_x86.dll,,,0x00004000
+
+[MW_UmdWowFiles.security]
+"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;BU)(A;;GRGX;;;AC)(A;;GRGX;;;S-1-15-2-2)"
+
+[MW_Settings]
+HKR,,UserModeDriverName,%REG_MULTI_SZ%,maliumd.dll,maliumd.dll,maliumd.dll,maliumd.dll
+HKR,,UserModeDriverNameWow,%REG_MULTI_SZ%,maliumd_x86.dll,maliumd_x86.dll,maliumd_x86.dll,maliumd_x86.dll
+HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,maliumd
+
+[MW_Settings_Win10]
+HKR,,UserModeDriverName,%REG_MULTI_SZ%,%13%\maliumd_arm64.dll,%13%\maliumd_arm64.dll,%13%\maliumd_arm64.dll,%13%\maliumd_arm64.dll
+HKR,,UserModeDriverNameWow,%REG_MULTI_SZ%,%13%\maliumd_x86.dll,%13%\maliumd_x86.dll,%13%\maliumd_x86.dll,%13%\maliumd_x86.dll
+HKR,,InstalledDisplayDrivers,%REG_MULTI_SZ%,maliumd_arm64
+
+[MW_Settings_Common]
+HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Scheduler",EnablePreemption,%REG_DWORD%,0
+
+[MW_Inst.Services]
+AddService = r8sgpu,0x00000002,MW_Service
+
+[MW_Inst_Win10.Services]
+AddService = r8sgpu,0x00000002,MW_Service
+
+[MW_Service]
+DisplayName    = %MW.SvcDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 0 ; SERVICE_ERROR_IGNORE
+ServiceBinary  = %13%\r8sgpu.sys
+LoadOrderGroup = Video
+
+[Strings]
+ProviderName  = "r8s-woa"
+DiskName      = "r8s-woa Mali-G77 WDDM driver"
+MW.DeviceDesc = "Samsung Exynos 990 Mali-G77 (WDDM)"
+MW.SvcDesc    = "r8s-woa Mali-G77 WDDM driver"
+REG_DWORD     = 0x00010001
+REG_SZ        = 0x00000000
+REG_MULTI_SZ  = 0x00010000

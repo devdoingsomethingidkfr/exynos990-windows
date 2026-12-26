@@ -170,6 +170,35 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "SAMSUN", "S5E9830 ", 4)
         }
 
         //
+        // r8s-woa: Mali-G77 MP11 (mali@18500000), for r8sgpu.sys. The UEFI powers the G3D domain
+        // (R8sProbe "gpu"); _STA reads EMBEDDED_G3D_STATUS (PMU+0x2204 bit 0) so the device only
+        // exists when that worked: a register access with the domain off is an SError. With no
+        // GPU0, Windows keeps the Basic Display Driver on the firmware framebuffer.
+        // Interrupts: DT JOB 0x12D, MMU 0x12E, GPU 0x12C (SPI + 32).
+        //
+        Device (GPU0)
+        {
+            Name (_HID, "RWOA000A")
+            Name (_UID, 0)
+            Name (_CCA, 0)
+            OperationRegion (G3PM, SystemMemory, 0x15862204, 4)
+            Field (G3PM, DWordAcc, NoLock, Preserve) { G3ST, 32 }
+            Method (_STA, 0, NotSerialized)
+            {
+                If (And (G3ST, 1)) { Return (0x0F) }
+                Return (0x00)
+            }
+            Name (_CRS, ResourceTemplate ()
+            {
+                Memory32Fixed (ReadWrite, 0x18500000, 0x00005000)
+                Memory32Fixed (ReadWrite, 0x15862000, 0x00001000)
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 333 }
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 334 }
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 332 }
+            })
+        }
+
+        //
         // r8s-woa: Exynos PCIe channel 0 (QCA6390 Wi-Fi) diagnostic bus parent.
         // The one-shot UEFI probe configures iATU CFG0 before Windows starts; r8spcie
         // reads this aperture and reports a child only when 17CB:1101 is present.

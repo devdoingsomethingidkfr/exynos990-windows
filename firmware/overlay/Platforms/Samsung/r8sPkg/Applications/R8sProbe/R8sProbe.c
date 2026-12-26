@@ -5,6 +5,8 @@
   cfg holds the mode; it is deleted first thing, so a hang can't repeat on the next boot.
   Everything is logged to \r8s-probe.txt (Pull-Logs.ps1 fetches it).
 
+    gputest  the GPU's power domain (pd-embedded_g3d) on, clock through ACPM DVFS, Mali-G77 registers logged.
+             "wifi boot gpu" does the same on every boot and leaves the GPU on for Windows (r8sgpu.sys).
     acpm   read only: the ACPM co-processor's IPC channel table (APM SRAM), and the PMIC
            registers of the Wi-Fi supply (S2MPS19 BUCK4M) read through ACPM IPC.
     wifi   acpm, then: BUCK4M on (VDD_WIFI_0P95: not on at boot, and only ACPM can reach
@@ -103,6 +105,7 @@
 STATIC EFI_FILE_PROTOCOL  *mRoot;
 STATIC BOOLEAN            mBootMode;     // "wifi boot": every boot, before Windows
 STATIC EFI_FILE_PROTOCOL  *mLog;
+STATIC BOOLEAN            mGpuOk;
 STATIC BOOLEAN            mQuiet;        // "wifi boot": log to RAM, write once at the end
 STATIC CHAR8              mQuietBuf[32768];
 STATIC UINTN              mQuietLen;
@@ -1605,6 +1608,189 @@ SndPowerClocks (
   return TRUE;
 }
 
+// ---------------------------------------------------------------- GPU (Mali-G77 MP11)
+
+//
+// pd-embedded_g3d on, as Samsung's kernel does it (flexpmu_cal_local_exynos9830.h embedded_g3d_on, pmucal_local.c,
+// exynos-el3_mon.c), then the clock through ACPM DVFS (acpm_dvfs.c exynos_acpm_set_rate; the DVFS channel is the
+// clock-controller's acpm-ipc-channel, 0 in the live DT; G3D is dvfs index 10; rates in kHz). The GPU is left on for
+// Windows: the ACPI GPU0 device reads EMBEDDED_G3D_STATUS in _STA, so r8sgpu.sys only loads when this worked.
+//
+#define G3D_PMU_CFG          0x2200
+#define G3D_PMU_STAT         0x2204
+#define G3D_PMU_OUT          0x2220
+#define PMU_ATOMIC_SET       0xC000          // pmucal_set_bit_atomic: offset | 0xC000
+#define G3D_CMU_TOP          0x1A330000      // PLL_G3D: CON0 +0x100, CON1 +0x104
+#define G3D_CMU              0x18400000      // CMU_G3D: PLL_CON0_MUX_CLKCMU_EMBEDDED_G3D_USER +0x600
+#define G3D_GPU              0x18500000      // mali@18500000, 0x5000
+#define G3D_NEED_SMC         0x18410204      // pd-embedded_g3d need_smc
+#define G3D_DVFS_IDX         10              // enum acpm_dvfs_id: G3D
+#define G3D_START_KHZ        260000          // gpu_dvfs_start_clock (0x3F7A0)
+#define ACPM_DVFS_CH_ID      0
+
+STATIC ACPM_CH  mDvfsCh;
+
+// The DVFS channel's table entry (found by id). Only the table and the queue indices are read.
+STATIC
+BOOLEAN
+AcpmOpenDvfs (
+  VOID
+  )
+{
+  UINTN   Fw = APM_SRAM + ACPM_INITDATA;
+  UINT32  IpcChannels = R32 (Fw + 8), IpcApMax = R32 (Fw + 24), i, k, Base;
+
+  if ((IpcApMax == 0) || (IpcApMax > 32) || (IpcChannels == 0) || (IpcChannels >= APM_SRAM_SIZE)) {
+    return FALSE;
+  }
+  for (i = 0; (i < IpcApMax) && (IpcChannels + (i + 1) * 72 <= APM_SRAM_SIZE); i++) {
+    Base = APM_SRAM + IpcChannels + i * 72;
+    if (R32 (Base) != ACPM_DVFS_CH_ID) {
+      continue;
+    }
+    for (k = 16; k <= 48; k += 4) {
+      if ((k != 28) && (k != 32) && (k != 36) && !SramOk (R32 (Base + k))) {
+        Log (L"GPU: DVFS channel (table %d) queue offset +%d = 0x%x outside the SRAM\n", i, k, R32 (Base + k));
+        return FALSE;
+      }
+    }
+    mDvfsCh.Id      = R32 (Base);
+    mDvfsCh.Type    = R32 (Base + 12);
+    mDvfsCh.Poll    = R32 (Base + 68);
+    mDvfsCh.TxRear  = APM_SRAM + R32 (Base + 16);
+    mDvfsCh.TxFront = APM_SRAM + R32 (Base + 20);
+    mDvfsCh.TxBase  = APM_SRAM + R32 (Base + 24);
+    mDvfsCh.RxRear  = APM_SRAM + R32 (Base + 40);
+    mDvfsCh.RxFront = APM_SRAM + R32 (Base + 44);
+    mDvfsCh.RxBase  = APM_SRAM + R32 (Base + 48);
+    mDvfsCh.Len     = R32 (Base + 52);
+    mDvfsCh.Size    = R32 (Base + 56);
+    Log (L"GPU: DVFS channel = table %d, id %d type %d poll %d, queue %d x %d B\n",
+         i, mDvfsCh.Id, mDvfsCh.Type, mDvfsCh.Poll, mDvfsCh.Len, mDvfsCh.Size);
+    return (mDvfsCh.Len != 0) && (mDvfsCh.Len <= 64) && (mDvfsCh.Size >= 16) && (mDvfsCh.Size <= 64);
+  }
+  Log (L"GPU: no ACPM channel with id %d\n", ACPM_DVFS_CH_ID);
+  return FALSE;
+}
+
+STATIC
+EFI_STATUS
+AcpmDvfs (
+  IN OUT UINT32  Cmd[4]
+  )
+{
+  ACPM_CH     Save = mCh;
+  EFI_STATUS  Status;
+
+  mCh    = mDvfsCh;
+  Status = AcpmSend (Cmd);
+  mCh    = Save;
+  return Status;
+}
+
+STATIC
+VOID
+GpuDump (
+  VOID
+  )
+{
+  UINTN  g = G3D_GPU;
+
+  Log (L"GPU: GPU_ID %08x  L2_FEATURES %08x  CORE_FEATURES %08x  TILER_FEATURES %08x  MEM_FEATURES %08x\n",
+       R32 (g + 0x000), R32 (g + 0x004), R32 (g + 0x008), R32 (g + 0x00C), R32 (g + 0x010));
+  Log (L"GPU: MMU_FEATURES %08x  AS_PRESENT %08x  JS_PRESENT %08x  GPU_STATUS %08x  COHERENCY_FEATURES %08x\n",
+       R32 (g + 0x014), R32 (g + 0x018), R32 (g + 0x01C), R32 (g + 0x034), R32 (g + 0x300));
+  Log (L"GPU: SHADER_PRESENT %08x%08x  TILER_PRESENT %08x  L2_PRESENT %08x  STACK_PRESENT %08x\n",
+       R32 (g + 0x104), R32 (g + 0x100), R32 (g + 0x110), R32 (g + 0x120), R32 (g + 0xE00));
+  Log (L"GPU: THREAD_MAX_THREADS %x  MAX_WORKGROUP %x  MAX_BARRIER %x  THREAD_FEATURES %08x  THREAD_TLS_ALLOC %x\n",
+       R32 (g + 0x0A0), R32 (g + 0x0A4), R32 (g + 0x0A8), R32 (g + 0x0AC), R32 (g + 0x310));
+  Log (L"GPU: TEXTURE_FEATURES %08x %08x %08x %08x  JS0_FEATURES %08x JS1 %08x JS2 %08x\n",
+       R32 (g + 0x0B0), R32 (g + 0x0B4), R32 (g + 0x0B8), R32 (g + 0x0BC), R32 (g + 0x0C0), R32 (g + 0x0C4), R32 (g + 0x0C8));
+  Log (L"GPU: SHADER_READY %08x  TILER_READY %08x  L2_READY %08x  SHADER_CONFIG %08x  TILER_CONFIG %08x  L2_MMU_CONFIG %08x  JM_CONFIG %08x\n",
+       R32 (g + 0x140), R32 (g + 0x150), R32 (g + 0x160), R32 (g + 0xF04), R32 (g + 0xF08), R32 (g + 0xF0C), R32 (g + 0xF00));
+  Log (L"GPU: COHERENCY_ENABLE %08x  GPU_IRQ_RAWSTAT %08x  JOB_IRQ_RAWSTAT %08x  MMU_IRQ_RAWSTAT %08x  L2_CONFIG %08x\n",
+       R32 (g + 0x304), R32 (g + 0x020), R32 (g + 0x1000), R32 (g + 0x2000), R32 (g + 0x048));
+}
+
+// TRUE when the G3D domain is on, the GPU's registers are reachable and GPU_ID looks like a Mali.
+STATIC
+BOOLEAN
+GpuOn (
+  IN BOOLEAN  Ipc
+  )
+{
+  UINT32      Cmd[4], i, Id;
+  UINT64      Ret;
+  EFI_STATUS  Status;
+
+  if (!MapIo (PMU_BASE + PMU_ATOMIC_SET, 0x4000, L"PMU atomic set") || !MapIo (G3D_CMU_TOP, 0x1000, L"CMU_TOP") ||
+      !MapIo (G3D_CMU, 0x4000, L"CMU_G3D") || !MapIo (G3D_GPU, 0x5000, L"Mali"))
+  {
+    return FALSE;
+  }
+
+  Log (L"GPU: EMBEDDED_G3D CONFIG %x STATUS %x OUT %x;  PLL_G3D CON0 %08x CON1 %08x;  G3D_USER mux %08x\n",
+       R32 (PMU_BASE + G3D_PMU_CFG), R32 (PMU_BASE + G3D_PMU_STAT), R32 (PMU_BASE + G3D_PMU_OUT),
+       R32 (G3D_CMU_TOP + 0x100), R32 (G3D_CMU_TOP + 0x104), R32 (G3D_CMU + 0x600));
+
+  if (R32 (PMU_BASE + G3D_PMU_STAT) & 1) {
+    Log (L"GPU: domain already on\n");
+  } else {
+    W32 (G3D_CMU_TOP + 0x104, 0x30000003);                        // PLL_CON1_PLL_G3D
+    SET32 (G3D_CMU_TOP + 0x100, BIT4);                            // PLL_CON0_PLL_G3D
+    SET32 (G3D_CMU + 0x600, BIT4);                                // PLL_CON0_MUX_CLKCMU_EMBEDDED_G3D_USER
+    W32 (PMU_BASE + (G3D_PMU_OUT | PMU_ATOMIC_SET), 0x2);         // EMBEDDED_G3D_OUT |= 2
+    gBS->Stall (0x118);
+    SET32 (PMU_BASE + G3D_PMU_CFG, BIT0);                         // EMBEDDED_G3D_CONFIGURATION
+    for (i = 0; (i < 1000) && !(R32 (PMU_BASE + G3D_PMU_STAT) & 1); i++) {
+      gBS->Stall (10);
+    }
+    if (!(R32 (PMU_BASE + G3D_PMU_STAT) & 1)) {
+      Log (L"GPU: domain does not come on (STATUS %x); switching it back off\n", R32 (PMU_BASE + G3D_PMU_STAT));
+      CLR32 (PMU_BASE + G3D_PMU_CFG, BIT0);
+      CLR32 (G3D_CMU + 0x600, BIT4);
+      CLR32 (G3D_CMU_TOP + 0x100, BIT4);
+      W32 (G3D_CMU_TOP + 0x104, 0x10000001);
+      return FALSE;
+    }
+    Log (L"GPU: domain on after %d polls\n", i);
+  }
+
+  // DTZPC restore: without it the GPU's registers are secure-only and a read is an SError.
+  Ret = R8sSmc (0x82000410ULL, 1, G3D_NEED_SMC, 2);
+  Log (L"GPU: DTZPC restore SMC answers %lx\n", Ret);
+  if ((UINT32)Ret != 0) {
+    Log (L"GPU: refused - not touching the GPU's registers\n");
+    return FALSE;
+  }
+
+  // Clock and voltage: ACPM DVFS.
+  if (Ipc && AcpmOpenDvfs ()) {
+    Cmd[0] = G3D_DVFS_IDX; Cmd[1] = 0; Cmd[2] = 1 /* FREQ_GET */; Cmd[3] = 0;
+    Status = AcpmDvfs (Cmd);
+    Log (L"GPU: ACPM FREQ_GET ... %r  %08x %d %x %x\n", Status, Cmd[0], Cmd[1], Cmd[2], Cmd[3]);
+    Cmd[0] = G3D_DVFS_IDX; Cmd[1] = G3D_START_KHZ; Cmd[2] = 0 /* FREQ_REQ */; Cmd[3] = 0;
+    Status = AcpmDvfs (Cmd);
+    Log (L"GPU: ACPM FREQ_REQ %d kHz ... %r  %08x %d %x %x\n", G3D_START_KHZ, Status, Cmd[0], Cmd[1], Cmd[2], Cmd[3]);
+    gBS->Stall (2000);
+    Cmd[0] = G3D_DVFS_IDX; Cmd[1] = 0; Cmd[2] = 1; Cmd[3] = 0;
+    Status = AcpmDvfs (Cmd);
+    Log (L"GPU: ACPM FREQ_GET ... %r  %08x %d %x %x\n", Status, Cmd[0], Cmd[1], Cmd[2], Cmd[3]);
+  } else {
+    Log (L"GPU: no ACPM DVFS: clock left at the PLL's reset rate\n");
+  }
+  Log (L"GPU: PLL_G3D CON0 %08x CON1 %08x\n", R32 (G3D_CMU_TOP + 0x100), R32 (G3D_CMU_TOP + 0x104));
+
+  Id = R32 (G3D_GPU);
+  GpuDump ();
+  if ((Id >> 16) != 0x9000) {
+    Log (L"GPU: GPU_ID %08x is not a Mali-G77 (expected 9000xxxx)\n", Id);
+    return FALSE;
+  }
+  Log (L"GPU: Mali-G77 r%dp%d ready for Windows\n", (Id >> 12) & 0xF, (Id >> 4) & 0xFF);
+  return TRUE;
+}
+
 STATIC
 VOID
 SndTest (
@@ -1833,6 +2019,18 @@ R8sProbeMain (
   if (AsciiStrStr (Mode, "sndtest") != NULL) {
     SndTest (Ipc);
     goto Done;
+  }
+  if (AsciiStrStr (Mode, "gpu") != NULL) {
+    // "gputest" (once) or "... gpu" in the boot mode: G3D domain on and left on for Windows' r8sgpu.
+    Log (L"--- GPU power for Windows ---\n");
+    mGpuOk = GpuOn (Ipc);
+    Log (L"GPU: %a\n", mGpuOk ? "ready" : "FAILED");
+    if (mQuiet) {
+      Print (L"GPU: %a\n", mGpuOk ? "ready" : "failed");
+    }
+    if (AsciiStrStr (Mode, "gputest") != NULL) {
+      goto Done;
+    }
   }
   if (mBootMode) {
     // Every boot: the audio block powered and clocked for Windows' r8saudio (it does ABOX and the amplifiers).
