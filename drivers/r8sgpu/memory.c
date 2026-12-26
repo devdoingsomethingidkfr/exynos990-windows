@@ -604,7 +604,7 @@ static NTSTATUS BuildPaging1x(MW_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *Arg)
             return STATUS_SUCCESS;
         a->Unmaps++;
         ExAcquireFastMutex(&a->MmuLock);
-        MwScanUnmap(a, alloc);
+        MwScanEvict(a, alloc);      /* the picture back to VidMm's pages first */
         if (alloc->Mapped) {
             MkMmuUnmapPages(&a->Gpu, alloc->GpuVa, alloc->Pages);
             st = MwFlushMmu(a, alloc->GpuVa, alloc->Pages, TRUE);

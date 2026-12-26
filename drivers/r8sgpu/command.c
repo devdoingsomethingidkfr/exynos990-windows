@@ -419,6 +419,8 @@ static PUCHAR AllocationVa(MW_ALLOCATION *Alloc, PMDL Mdl)
     PUCHAR va;
     if (Alloc == NULL || Mdl == NULL)
         return NULL;
+    if (Alloc->ScanVa != NULL)      /* r8s: it lives in a contiguous scan-out slot */
+        return Alloc->ScanVa;
     va = (PUCHAR)MmGetSystemAddressForMdlSafe(Mdl, NormalPagePriority | MdlMappingNoExecute);
     return va != NULL ? va + (SIZE_T)Alloc->MdlPage * PAGE_SIZE : NULL;
 }
@@ -1159,6 +1161,8 @@ static void ShowPrimary(MW_ADAPTER *A, MW_ALLOCATION *P)
         return;
     }
     src += (SIZE_T)P->MdlPage << PAGE_SHIFT;
+    if (P->ScanVa != NULL)          /* r8s: the GPU draws in its scan-out slot */
+        src = P->ScanVa;
     {
         UINT deg = MwFlipDegrees(A, P);
         if (deg != 0) {

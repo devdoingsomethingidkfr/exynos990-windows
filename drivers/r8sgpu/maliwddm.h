@@ -69,6 +69,7 @@ typedef struct _MW_ALLOCATION {
     /* A primary the display controller can read: its IO address while it
      * is mapped (scanout.c), else 0. */
     ULONG ScanIova;
+    PUCHAR ScanVa;               /* r8s: the CPU view of the contiguous slot it lives in, else NULL */
     ULONG64 ScanLastUse;         /* last transition to or from this surface */
     /* memory.c's accounting: the per-process entry (index + 1, 0 none)
      * and whether the allocation is counted as resident. */
@@ -975,6 +976,7 @@ void MwScanWinToFb(MW_ADAPTER *A, ULONG Mst, ULONG Cfg, ULONG Pa);
 UINT MwFlipDegrees(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 void MwScanMap(MW_ADAPTER *A, struct _MW_ALLOCATION *P, PPFN_NUMBER Pfn, ULONG Pages);
 void MwScanUnmap(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
+void MwScanEvict(MW_ADAPTER *A, struct _MW_ALLOCATION *P);
 NTSTATUS MwScanSet(MW_ADAPTER *A, MW_ESCAPE_SCANOUT_DATA *D);
 void MwCommandInit(MW_ADAPTER *A);
 void MwCopyForget(MW_ADAPTER *A, struct _MW_ALLOCATION *Alloc, BOOLEAN Freed);
