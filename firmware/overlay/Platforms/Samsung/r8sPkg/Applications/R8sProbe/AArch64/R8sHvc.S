@@ -10,3 +10,13 @@ ASM_FUNC(R8sHvc)
   hvc   #0
   dsb   sy
   ret
+
+//
+// UINT64 R8sSmc (UINT64 Function, UINT64 A1, UINT64 A2, UINT64 A3): one SMC to EL3 (Samsung's
+// SMC_PREPARE_PD_ONOFF for the audio power domain's DTZPC restore). Result in x0.
+//
+ASM_FUNC(R8sSmc)
+  dsb   sy
+  smc   #0
+  dsb   sy
+  ret

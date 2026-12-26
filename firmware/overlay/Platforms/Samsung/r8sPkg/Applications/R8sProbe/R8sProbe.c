@@ -389,6 +389,8 @@ AcpmSend (
 
 // acpm_mfd protocol: cmd[0] = reg | type << 8 | channel << 12; cmd[1] = func | value << 8;
 // answer: cmd[1] bits 15:8 = data, 31:24 = return code.
+STATIC UINT8  mPmicChannel = S2MPS19_SPEEDY;   // 0 main PMIC (S2MPS19), 1 sub PMIC (S2MPS22)
+
 STATIC
 EFI_STATUS
 PmicRead (
@@ -400,7 +402,7 @@ PmicRead (
   UINT32      Cmd[4] = { 0 };
   EFI_STATUS  Status;
 
-  Cmd[0] = Reg | ((UINT32)(Type & 0xF) << 8) | ((UINT32)S2MPS19_SPEEDY << 12);
+  Cmd[0] = Reg | ((UINT32)(Type & 0xF) << 8) | ((UINT32)mPmicChannel << 12);
   Cmd[1] = 0;                                       // FUNC_READ
   Status = AcpmSend (Cmd);
   if (EFI_ERROR (Status)) {
@@ -421,7 +423,7 @@ PmicWrite (
   UINT32      Cmd[4] = { 0 };
   EFI_STATUS  Status;
 
-  Cmd[0] = Reg | ((UINT32)(Type & 0xF) << 8) | ((UINT32)S2MPS19_SPEEDY << 12);
+  Cmd[0] = Reg | ((UINT32)(Type & 0xF) << 8) | ((UINT32)mPmicChannel << 12);
   Cmd[1] = 1 | ((UINT32)Val << 8);                  // FUNC_WRITE
   Status = AcpmSend (Cmd);
   if (EFI_ERROR (Status)) {
@@ -1168,6 +1170,541 @@ PcieReadEndpoint (
 
 // ---------------------------------------------------------------- main
 
+
+// ================================================================ sound test ("sndtest", one-shot)
+//
+// The loudspeakers the way Jesvi-iOS plays them on the S20+ (same SoC; redwood_exynos_sound.c, snd=1 with
+// snd_samsung=1): Samsung's audio DSP stays off and the AP drives ABOX itself: pd-aud on, CMU_AUD (PLL_AUD0
+// 1179.648 MHz), the stock kernel's playback register set, RDMA3 -> SIFS0 -> UAIF2 (DSP_A, 4 x 32 bit, 6.144 MHz)
+// -> the two CS35L41 amplifiers (bit-banged I2C on gpp4-2/3, 0x41 top = slot 0 reset gpb2-4, 0x40 bottom =
+// slot 1 reset gpb2-5: the same in the S20 FE's device tree). Plays 3 s of 1 kHz at -20 dBFS with the
+// amplifiers 24 dB under their full level, then stops. Every step logged (and flushed) first.
+//
+#define SND_PMU_AUD_CFG      0x1900
+#define SND_PMU_AUD_STATUS   0x1904
+#define SND_PMU_ABOX_PAD     0x1920
+#define SND_CMU              0x18C00000
+#define SND_ABOX             0x18C50000
+#define SND_MMU              0x18E50000
+#define SND_PERIC0           0x10430000
+#define SND_GPP4             (SND_PERIC0 + 0x80)
+#define SND_GPB1             (PERIC1_PINCTRL + 0x100)
+#define SND_GPB2             (PERIC1_PINCTRL + 0x120)
+#define SND_RDMA(o)          (SND_ABOX + 0x1300 + (o))           // RDMA3
+#define SND_UAIF_CTRL0       (SND_ABOX + 0x520)
+#define SND_UAIF_CTRL1       (SND_ABOX + 0x524)
+#define SND_UAIF_STATUS      (SND_ABOX + 0x52C)
+#define SND_RING_FRAMES      8160U                               // 170 periods of 1 kHz: no click at the wrap
+#define SND_RING_BYTES       (SND_RING_FRAMES * 4)
+
+extern UINT64  R8sSmc (UINT64 Function, UINT64 A1, UINT64 A2, UINT64 A3);
+
+STATIC CONST UINT16  mSndRegOff[] = {
+  0x0038, 0x0044, 0x0200, 0x0204, 0x0208, 0x020c, 0x0210, 0x0214, 0x0218, 0x021c, 0x0220, 0x0224, 0x0228, 0x022c,
+  0x0230, 0x0234, 0x0238, 0x023c, 0x0240, 0x0244, 0x0248, 0x024c, 0x0250, 0x0254, 0x0258, 0x025c, 0x0260, 0x0264,
+  0x0268, 0x026c, 0x0280, 0x0284, 0x0288, 0x028c, 0x0290, 0x0294, 0x0298, 0x029c, 0x02a0, 0x02b0, 0x02b4, 0x02b8,
+  0x0300, 0x0304, 0x030c, 0x0310, 0x0328, 0x032c, 0x0330, 0x0334, 0x0338, 0x034c, 0x0350, 0x0354, 0x0358, 0x2710,
+  0x2714, 0x2718, 0x271c, 0x2700
+};
+STATIC CONST UINT32  mSndRegVal[] = {
+  0x00000010, 0x00000140, 0x03020202, 0x0000001b, 0x00000000, 0x00000000, 0x72100000, 0xffff3654, 0x02020202,
+  0x02000202, 0x02000000, 0x02000200, 0x02000400, 0x00800600, 0x02000800, 0x02000a00, 0x02000c00, 0x02000e00,
+  0x02001000, 0x02001200, 0x02001400, 0x02001600, 0x02c01800, 0x01a01ac0, 0x01a01c60, 0x01101e00, 0x02c02000,
+  0x01a022c0, 0x01a02460, 0x01102600, 0x00802800, 0x02002a00, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+  0x00000000, 0x00000000, 0x00010008, 0x20010101, 0x01010101, 0x01010101, 0x00000000, 0x00000948, 0x00000000,
+  0x00732100, 0x02000000, 0x02000200, 0x02000400, 0x02000600, 0x02000800, 0x02c00a00, 0x01a00cc0, 0x01a00e60,
+  0x01901000, 0x00010000, 0x00000ccc, 0x00010000, 0x00000ccc, 0x9bb000fc
+};
+
+// cs35l41-tables.c otp_map_2 (from Jesvi-iOS): register, shift, size
+STATIC CONST struct { UINT32 Reg; UINT8 Shift, Size; } mOtpMap[99] = {
+  {0x02030,0,4}, {0x02030,7,1}, {0x0208c,24,6}, {0x02090,14,4}, {0x02090,10,4}, {0x0300c,11,4}, {0x0394c,23,2}, {0x03950,0,7},
+  {0x03950,8,7}, {0x03950,16,8}, {0x03950,24,8}, {0x03954,0,7}, {0x03954,8,7}, {0x03954,16,8}, {0x03954,24,8}, {0x03958,0,7},
+  {0x03958,8,7}, {0x03958,16,8}, {0x03958,24,8}, {0x0395c,0,7}, {0x0395c,8,7}, {0x0395c,16,8}, {0x0395c,24,8}, {0x0416c,0,8},
+  {0x04160,0,7}, {0x0416c,8,8}, {0x04160,16,10}, {0x0416c,16,12}, {0x0416c,28,1}, {0x04170,0,6}, {0x04170,6,1}, {0x04170,8,6},
+  {0x04170,14,1}, {0x04170,16,9}, {0x04360,0,5}, {0x04360,6,9}, {0x04448,0,8}, {0x04448,8,8}, {0x04448,16,8}, {0x04448,24,8},
+  {0x0444c,0,3}, {0x06e30,0,5}, {0x06e30,8,5}, {0x06e30,16,5}, {0x06e30,24,5}, {0x06e34,0,5}, {0x06e34,8,5}, {0x06e34,16,5},
+  {0x06e34,24,5}, {0x06e38,0,5}, {0x06e38,8,5}, {0x06e38,16,5}, {0x06e38,24,5}, {0x06e3c,0,5}, {0x06e3c,8,5}, {0x06e3c,16,5},
+  {0x06e3c,24,5}, {0x06e40,0,5}, {0x06e40,8,5}, {0x06e40,16,5}, {0x06e40,24,5}, {0x06e44,0,5}, {0x06e48,0,10}, {0x06e48,10,10},
+  {0x06e48,20,10}, {0x06e4c,0,10}, {0x06e4c,10,10}, {0x06e4c,20,10}, {0x06e50,0,10}, {0x06e50,10,10}, {0x06e50,20,10}, {0x06e54,0,10},
+  {0x06e54,10,10}, {0x06e54,20,10}, {0x06e58,0,10}, {0x06e58,10,10}, {0x06e58,20,10}, {0x06e5c,0,10}, {0x06e5c,10,10}, {0x06e5c,20,10},
+  {0x06e60,0,10}, {0x06e60,10,10}, {0x06e60,20,10}, {0x06e64,0,10}, {0x07418,7,5}, {0x0741c,0,5}, {0x0741c,11,4}, {0x0741c,19,4},
+  {0x07434,17,1}, {0x07434,18,7}, {0x07068,0,9}, {0x0410c,7,1}, {0x0400c,0,7}, {0x04000,11,1}, {0x17040,0,8}, {0x17040,8,8},
+  {0x17040,16,8}, {0x17040,24,8}, {0x17044,0,24},
+};
+
+STATIC
+BOOLEAN
+SndWait (
+  IN UINTN   Addr,
+  IN UINT32  Mask,
+  IN UINT32  Want,
+  IN UINT32  Us
+  )
+{
+  UINT32  i;
+
+  for (i = 0; i < Us; i += 10) {
+    if ((R32 (Addr) & Mask) == Want) {
+      return TRUE;
+    }
+    gBS->Stall (10);
+  }
+  return (R32 (Addr) & Mask) == Want;
+}
+
+STATIC VOID SndDiv (UINT32 Off, UINT32 Mask, UINT32 Val)
+{
+  W32 (SND_CMU + Off, (R32 (SND_CMU + Off) & ~Mask) | Val);
+  SndWait (SND_CMU + Off, BIT16, 0, 1000);
+}
+
+// ---- bit-banged I2C on gpp4-2 (SCL) / gpp4-3 (SDA): a line is let go (input, the pull-up raises it) or pulled low
+#define I2C_SCL  2
+#define I2C_SDA  3
+STATIC VOID I2cLine (UINT32 Pin, BOOLEAN High)
+{
+  if (High) {
+    W32 (SND_GPP4, R32 (SND_GPP4) & ~(0xFU << (Pin * 4)));                               // input
+  } else {
+    W32 (SND_GPP4 + 4, R32 (SND_GPP4 + 4) & ~(1U << Pin));
+    W32 (SND_GPP4, (R32 (SND_GPP4) & ~(0xFU << (Pin * 4))) | (1U << (Pin * 4)));         // output low
+  }
+  gBS->Stall (5);
+}
+STATIC BOOLEAN I2cSda (VOID) { return (R32 (SND_GPP4 + 4) >> I2C_SDA) & 1; }
+STATIC VOID I2cStart (VOID) { I2cLine (I2C_SDA, TRUE); I2cLine (I2C_SCL, TRUE); I2cLine (I2C_SDA, FALSE); I2cLine (I2C_SCL, FALSE); }
+STATIC VOID I2cStop (VOID) { I2cLine (I2C_SDA, FALSE); I2cLine (I2C_SCL, TRUE); I2cLine (I2C_SDA, TRUE); }
+STATIC BOOLEAN I2cByte (UINT8 B)       // TRUE = acknowledged
+{
+  UINT32   i;
+  BOOLEAN  Ack;
+
+  for (i = 0; i < 8; i++) {
+    I2cLine (I2C_SDA, (B & 0x80) != 0);
+    I2cLine (I2C_SCL, TRUE);
+    I2cLine (I2C_SCL, FALSE);
+    B <<= 1;
+  }
+  I2cLine (I2C_SDA, TRUE);
+  I2cLine (I2C_SCL, TRUE);
+  Ack = !I2cSda ();
+  I2cLine (I2C_SCL, FALSE);
+  return Ack;
+}
+STATIC UINT8 I2cRead (BOOLEAN Last)
+{
+  UINT32  i;
+  UINT8   B = 0;
+
+  I2cLine (I2C_SDA, TRUE);
+  for (i = 0; i < 8; i++) {
+    I2cLine (I2C_SCL, TRUE);
+    B = (UINT8)((B << 1) | (I2cSda () ? 1 : 0));
+    I2cLine (I2C_SCL, FALSE);
+  }
+  I2cLine (I2C_SDA, Last);             // ACK all but the last
+  I2cLine (I2C_SCL, TRUE);
+  I2cLine (I2C_SCL, FALSE);
+  I2cLine (I2C_SDA, TRUE);
+  return B;
+}
+
+STATIC BOOLEAN AmpWrite (UINT8 Addr, UINT32 Reg, UINT32 Val)
+{
+  UINT8    B[8] = { (UINT8)(Reg >> 24), (UINT8)(Reg >> 16), (UINT8)(Reg >> 8), (UINT8)Reg,
+                    (UINT8)(Val >> 24), (UINT8)(Val >> 16), (UINT8)(Val >> 8), (UINT8)Val };
+  BOOLEAN  Ok;
+  UINT32   i;
+
+  I2cStart ();
+  Ok = I2cByte ((UINT8)(Addr << 1));
+  for (i = 0; Ok && i < 8; i++) {
+    Ok = I2cByte (B[i]);
+  }
+  I2cStop ();
+  return Ok;
+}
+
+STATIC BOOLEAN AmpRead (UINT8 Addr, UINT32 Reg, UINT32 *Val)
+{
+  BOOLEAN  Ok;
+  UINT32   i, V = 0;
+
+  I2cStart ();
+  Ok = I2cByte ((UINT8)(Addr << 1)) && I2cByte ((UINT8)(Reg >> 24)) && I2cByte ((UINT8)(Reg >> 16)) &&
+       I2cByte ((UINT8)(Reg >> 8)) && I2cByte ((UINT8)Reg);
+  if (Ok) {
+    I2cStart ();                       // repeated start
+    Ok = I2cByte ((UINT8)((Addr << 1) | 1));
+    for (i = 0; Ok && i < 4; i++) {
+      V = (V << 8) | I2cRead (i == 3);
+    }
+  }
+  I2cStop ();
+  *Val = V;
+  return Ok;
+}
+
+STATIC BOOLEAN AmpUpd (UINT8 Addr, UINT32 Reg, UINT32 Mask, UINT32 Val)
+{
+  UINT32  Old;
+
+  return AmpRead (Addr, Reg, &Old) && AmpWrite (Addr, Reg, (Old & ~Mask) | (Val & Mask));
+}
+
+STATIC VOID AmpKey (UINT8 Addr, BOOLEAN Unlock)
+{
+  AmpWrite (Addr, 0x40, Unlock ? 0x5555 : 0xCCCC);
+  AmpWrite (Addr, 0x40, Unlock ? 0xAAAA : 0x3333);
+}
+
+STATIC BOOLEAN AmpOtp (UINT8 Addr)
+{
+  UINT32  Mem[32], Id = 0, Bit = 16, Word = 2, i, Size, Value, Mask;
+
+  AmpKey (Addr, TRUE);
+  if (!AmpRead (Addr, 0x10, &Id)) {
+    return FALSE;
+  }
+  for (i = 0; i < 32; i++) {
+    if (!AmpRead (Addr, 0x400 + 4 * i, &Mem[i])) {
+      return FALSE;
+    }
+  }
+  Id &= 0xF;
+  if (((Mem[1] & 0xFFFFFFFE) != 0x1500) || ((Mem[2] & 0xFFFF) != 0x300) || (Id < 1) || (Id > 3)) {
+    Log (L"  amp %x: OTP header %08x %08x id %u: not unpacked\n", Addr, Mem[1], Mem[2], Id);
+    AmpKey (Addr, FALSE);
+    return FALSE;
+  }
+  for (i = 0; i < 99; i++) {
+    Size = mOtpMap[i].Size;
+    if (Bit + Size - 1 >= 32) {
+      Value = (Mem[Word] >> Bit) & ((1U << (32 - Bit)) - 1);
+      Word++;
+      Value |= (Mem[Word] & ((1U << (Bit + Size - 32)) - 1)) << (32 - Bit);
+      Bit += Size - 32;
+    } else {
+      Value = (Mem[Word] >> Bit) & ((1U << Size) - 1);
+      Bit += Size;
+    }
+    if (Bit == 32) {
+      Bit = 0;
+      Word++;
+    }
+    if ((mOtpMap[i].Reg != 0) && !((Id == 1) && (i == 93))) {
+      Mask = ((1U << Size) - 1) << mOtpMap[i].Shift;
+      if (!AmpUpd (Addr, mOtpMap[i].Reg, Mask, Value << mOtpMap[i].Shift)) {
+        AmpKey (Addr, FALSE);
+        return FALSE;
+      }
+    }
+  }
+  AmpKey (Addr, FALSE);
+  return TRUE;
+}
+
+// reset released before; identified, trimmed, set up for UAIF2 (slave, DSP_A, 32-bit slots, 24 bits, 48 kHz, SCLK 6.144 MHz), muted
+STATIC BOOLEAN AmpPrepare (UINT8 Addr, UINT32 Slot)
+{
+  UINT32  DevId = 0, RevId = 0, St = 0, i;
+
+  if (!AmpRead (Addr, 0x0, &DevId) || !AmpRead (Addr, 0x4, &RevId)) {
+    Log (L"  amp %x: does not answer\n", Addr);
+    return FALSE;
+  }
+  Log (L"  amp %x: device %x revision %x\n", Addr, DevId, RevId);
+  if (DevId != (((RevId & 0xF) % 2) ? 0x35B40U : 0x35A40U)) {
+    Log (L"  amp %x: not a CS35L41\n", Addr);
+    return FALSE;
+  }
+  AmpWrite (Addr, 0x10110, 0x7FFCFE3F);                              // IRQ1_MASK1
+  if (RevId == 0xA0) {
+    AmpKey (Addr, TRUE);
+    AmpWrite (Addr, 0x3854, 0x05180240);
+    AmpWrite (Addr, 0x7418, 0x9091A1C8);
+    AmpWrite (Addr, 0x3014, 0x0200EE0E);
+    AmpWrite (Addr, 0x381C, 0x00000051);
+    AmpWrite (Addr, 0x0054, 0x00000004);
+    AmpWrite (Addr, 0x10318, 0);
+    AmpWrite (Addr, 0x10B18, 0);
+    AmpKey (Addr, FALSE);
+  }
+  for (i = 0; i < 100; i++) {
+    if (AmpRead (Addr, 0x1001C, &St) && (St & 2)) {                 // IRQ1_STATUS4 OTP_BOOT_DONE
+      break;
+    }
+    gBS->Stall (1000);
+  }
+  if (!(St & 2)) {
+    Log (L"  amp %x: OTP_BOOT_DONE never came (%x)\n", Addr, St);
+    return FALSE;
+  }
+  if (!AmpOtp (Addr)) {
+    Log (L"  amp %x: OTP trims not unpacked\n", Addr);
+    return FALSE;
+  }
+  AmpUpd (Addr, 0x480C, 0x3, 0x3);                                   // SP_HIZ_CTRL
+  AmpUpd (Addr, 0x3808, 0x7F, ((4100 - 1600) / 50) + 0x10);          // boost peak 4100 mA
+  AmpUpd (Addr, 0x4808, 0xFF000000 | 0x0700 | 0x40 | 0x10 | 0x04 | 0x01, 32U << 24);   // SP_FORMAT: DSP_A, 32-bit slots
+  AmpUpd (Addr, 0x4840, 0x3F, 24);                                   // SP_RX_WL
+  AmpUpd (Addr, 0x4820, 0x3F3F, Slot | ((Slot ^ 1) << 8));           // SP_FRAME_RX_SLOT
+  AmpUpd (Addr, 0x2C0C, 0x1F, 0x03);                                 // GLOBAL_CLK_CTRL: 48 kHz
+  AmpUpd (Addr, 0x4804, 0x3F, 0x28);                                 // SP_RATE_CTRL: SCLK 6.144 MHz
+  AmpUpd (Addr, 0x2C04, 0x0800, 0x0800);                             // PLL from SCLK
+  AmpUpd (Addr, 0x2C04, 0x07E0, 0x28U << 5);
+  AmpUpd (Addr, 0x2C04, 0x0010, 0);
+  AmpUpd (Addr, 0x2C04, 0x0007, 0);
+  AmpUpd (Addr, 0x2C04, 0x0800, 0);
+  AmpUpd (Addr, 0x2C04, 0x0010, 0x0010);
+  AmpWrite (Addr, 0x4C00, 0x08);                                     // DAC_PCM1_SRC = ASPRX1
+  AmpUpd (Addr, 0x6000, 0x7FFU << 3, 0x400U << 3);                   // muted
+  AmpUpd (Addr, 0x4800, 1U << 16, 1U << 16);                         // ASPRX1 on
+  return TRUE;
+}
+
+STATIC BOOLEAN AmpUp (UINT8 Addr)
+{
+  UINT32  St = 0, t;
+
+  AmpWrite (Addr, 0x40, 0x55);
+  AmpWrite (Addr, 0x40, 0xAA);
+  AmpWrite (Addr, 0x2084, 0x002F1AA0);
+  AmpWrite (Addr, 0x40, 0xCC);
+  AmpWrite (Addr, 0x40, 0x33);
+  AmpUpd (Addr, 0x2014, 1, 1);                                       // PWR_CTRL1 GLOBAL_EN
+  for (t = 0; t < 20; t++) {
+    if (AmpRead (Addr, 0x10010, &St) && (St & (0x01000000 | 0x800281C0))) {
+      break;
+    }
+    gBS->Stall (1000);
+  }
+  AmpWrite (Addr, 0x10010, 0x01000000);
+  Log (L"  amp %x: power-up IRQ1_STATUS1 %08x (%a)\n", Addr, St,
+       (St & 0x800281C0) ? "FAULT" : (St & 0x01000000) ? "done" : "not done");
+  return (St & 0x01000000) && !(St & 0x800281C0);
+}
+
+STATIC VOID AmpDown (UINT8 Addr)
+{
+  UINT32  St = 0, t;
+
+  AmpUpd (Addr, 0x6000, 0x7FFU << 3, 0x400U << 3);
+  AmpUpd (Addr, 0x2014, 1, 0);
+  for (t = 0; t < 20; t++) {
+    if (AmpRead (Addr, 0x10010, &St) && (St & 0x00800000)) {
+      break;
+    }
+    gBS->Stall (1000);
+  }
+  AmpWrite (Addr, 0x10010, 0x00800000);
+  AmpWrite (Addr, 0x40, 0x55);
+  AmpWrite (Addr, 0x40, 0xAA);
+  AmpWrite (Addr, 0x2084, 0x002F1AA3);
+  AmpWrite (Addr, 0x40, 0xCC);
+  AmpWrite (Addr, 0x40, 0x33);
+}
+
+STATIC
+VOID
+SndTest (
+  IN BOOLEAN  Ipc
+  )
+{
+  STATIC CONST INT16    Tone[48] = {
+    0, 428, 848, 1254, 1638, 1995, 2317, 2600, 2838, 3028, 3165, 3249, 3277, 3249, 3165, 3028, 2838, 2600, 2317, 1995, 1638,
+    1254, 848, 428, 0, -428, -848, -1254, -1638, -1995, -2317, -2600, -2838, -3028, -3165, -3249, -3277, -3249, -3165, -3028,
+    -2838, -2600, -2317, -1995, -1639, -1254, -848, -428,
+  };
+  EFI_PHYSICAL_ADDRESS  Buf = 0xFFFFFFFF;
+  INT16                 *Pcm;
+  UINT32                i, Con3, St, Pos[6], Vol;
+  UINT8                 Ldo = 0;
+  UINT64                Ret;
+  BOOLEAN               Top, Bot;
+  CONST UINT32          Below = 24 * 8;                              // 24 dB under the amplifiers' full level
+
+  Log (L"--- sound test ---\n");
+  if (!MapIo (SND_CMU, 0x4000, L"CMU_AUD") || !MapIo (SND_ABOX, 0x3000, L"ABOX") || !MapIo (SND_MMU, 0x9000, L"ABOX SysMMU") ||
+      !MapIo (SND_PERIC0, 0x1000, L"PERIC0 pinctrl"))
+  {
+    return;
+  }
+
+  // 1. the amplifiers' VA (1.8 V): sub-PMIC S2MPS22 LDO4S, CTRL 0x2D, enable 7:6
+  if (Ipc) {
+    mPmicChannel = 1;
+    if (!EFI_ERROR (PmicRead (1, 0x2D, &Ldo)) && ((Ldo & 0xC0) != 0xC0)) {
+      PmicWrite (1, 0x2D, (UINT8)(Ldo | 0xC0));
+      gBS->Stall (5000);
+    }
+    PmicRead (1, 0x2D, &Ldo);
+    mPmicChannel = S2MPS19_SPEEDY;
+    Log (L"LDO4S (amps' VA) CTRL now %02x\n", Ldo);
+  } else {
+    Log (L"no ACPM: LDO4S left as it is\n");
+  }
+
+  // 2. pd-aud
+  Log (L"pd-aud status %x ...\n", R32 (PMU_BASE + SND_PMU_AUD_STATUS));
+  if (!(R32 (PMU_BASE + SND_PMU_AUD_STATUS) & 1)) {
+    W32 (PMU_BASE + SND_PMU_AUD_CFG, R32 (PMU_BASE + SND_PMU_AUD_CFG) | 1);
+    if (!SndWait (PMU_BASE + SND_PMU_AUD_STATUS, 1, 1, 10000)) {
+      Log (L"pd-aud does not power on\n");
+      return;
+    }
+  }
+  Log (L"DTZPC restore SMC ...\n");
+  Ret = R8sSmc (0x82000410ULL, 1, 0x18E10204ULL, 2);
+  W32 (PMU_BASE + SND_PMU_ABOX_PAD, R32 (PMU_BASE + SND_PMU_ABOX_PAD) | BIT11);
+  Log (L"pd-aud on, SMC answers %lx, pads %x\n", Ret, R32 (PMU_BASE + SND_PMU_ABOX_PAD));
+
+  // 3. CMU_AUD
+  Con3 = R32 (SND_CMU + 0x10C);
+  Log (L"PLL_AUD0 CON0 %x CON3 %x CON5 %x\n", R32 (SND_CMU + 0x100), Con3, R32 (SND_CMU + 0x114));
+  {
+    UINT64  M = (Con3 >> 16) & 0x3FF, P = (Con3 >> 8) & 0x3F, S = Con3 & 7, K = R32 (SND_CMU + 0x114) & 0xFFFF, Rate = 0;
+
+    if ((P != 0) && (S <= 6)) {
+      Rate = DivU64x64Remainder (MultU64x64 (26000000ULL, LShiftU64 (M, 16) + K), LShiftU64 (P, 16 + (UINTN)S), NULL);
+    }
+    if (!(Con3 & BIT29) || (Rate < 1179648000ULL - 118000) || (Rate > 1179648000ULL + 118000)) {
+      Log (L"PLL_AUD0 at %lu Hz: setting 1179.648 MHz\n", Rate);
+      W32 (SND_CMU + 0x100, R32 (SND_CMU + 0x100) & ~BIT4);
+      SndWait (SND_CMU + 0x100, BIT7, 0, 1000);
+      W32 (SND_CMU + 0x10C, R32 (SND_CMU + 0x10C) & ~BIT31);
+      W32 (SND_CMU + 0x000, 4 * 500);
+      W32 (SND_CMU + 0x114, (R32 (SND_CMU + 0x114) & ~0xFFFFU) | 31740);
+      Con3 = R32 (SND_CMU + 0x10C) & ~((0x3FFU << 16) | (0x3FU << 8) | 7U);
+      W32 (SND_CMU + 0x10C, Con3 | (181U << 16) | (4U << 8) | BIT4 | BIT31);
+      if (!SndWait (SND_CMU + 0x10C, BIT29, BIT29, 10000)) {
+        Log (L"PLL_AUD0 does not lock\n");
+        return;
+      }
+      W32 (SND_CMU + 0x100, R32 (SND_CMU + 0x100) | BIT4);
+      SndWait (SND_CMU + 0x100, BIT7, 0, 1000);
+    } else {
+      Log (L"PLL_AUD0 already at 1179.648 MHz\n");
+    }
+  }
+  SndDiv (0x1804, 0x7, 5);                                           // BUS 196.6 MHz
+  SndDiv (0x1808, 0x3, 2);                                           // BUSP
+  SndDiv (0x1800, 0x1FF, 15);                                        // AUDIF 73.728 MHz
+  SndDiv (0x1828, 0x1FF, 0);                                         // SCLK
+  {
+    STATIC CONST UINT32  Gates[] = { 0x2010, 0x2018, 0x2028, 0x2048, 0x2058, 0x205C, 0x2070, 0x2074, 0x2078, 0x2094, 0x20A0 };
+    STATIC CONST UINT32  Qchs[]  = { 0x301C, 0x3028, 0x3044, 0x3048 };
+    UINT32               g;
+
+    for (i = 0; i < ARRAY_SIZE (Gates); i++) {
+      g = R32 (SND_CMU + Gates[i]);
+      W32 (SND_CMU + Gates[i], (g & BIT20) ? (g | BIT21) : (g & ~BIT28));
+    }
+    for (i = 0; i < ARRAY_SIZE (Qchs); i++) {
+      W32 (SND_CMU + Qchs[i], (R32 (SND_CMU + Qchs[i]) & ~BIT0) | BIT1);
+    }
+  }
+  W32 (SND_CMU + 0x1014, R32 (SND_CMU + 0x1014) & ~0x3U);           // UAIF2 from AUDIF
+  SndWait (SND_CMU + 0x1014, BIT16, 0, 1000);
+  Log (L"CMU_AUD set: CON3 %x BUS %x AUDIF %x\n", R32 (SND_CMU + 0x10C), R32 (SND_CMU + 0x1804), R32 (SND_CMU + 0x1800));
+
+  // 4. the DMA ring (below 4 GB, ABOX's SysMMU off so it is read by physical address)
+  if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, EFI_SIZE_TO_PAGES (SND_RING_BYTES), &Buf))) {
+    Log (L"no buffer\n");
+    return;
+  }
+  Pcm = (INT16 *)(UINTN)Buf;
+  for (i = 0; i < SND_RING_FRAMES; i++) {
+    Pcm[2 * i] = Pcm[2 * i + 1] = Tone[i % 48];
+  }
+  WriteBackDataCacheRange (Pcm, SND_RING_BYTES);
+
+  // 5. ABOX: the stock kernel's playback register set, UAIF2 4 x 32 bit, RDMA3 on our ring
+  Log (L"ABOX IP %x version %x; SysMMU CTRL %x CTRL_VM %x\n", R32 (SND_ABOX), R32 (SND_ABOX + 4), R32 (SND_MMU), R32 (SND_MMU + 0x8000));
+  if ((R32 (SND_MMU) & 7) || (R32 (SND_MMU + 0x8000) & 1)) {
+    W32 (SND_MMU + 0x8000, 0);
+    W32 (SND_MMU, 0);
+    Log (L"SysMMU turned off\n");
+  }
+  W32 (SND_ABOX + 0x10, 1);                                          // SYSPOWER_CTRL: DRAM on
+  SndWait (SND_ABOX + 0x14, 1, 1, 10000);
+  W32 (SND_RDMA (0), R32 (SND_RDMA (0)) & ~1U);
+  W32 (SND_UAIF_CTRL0, R32 (SND_UAIF_CTRL0) & ~1U);
+  for (i = 0; i < ARRAY_SIZE (mSndRegOff); i++) {
+    W32 (SND_ABOX + mSndRegOff[i], mSndRegVal[i]);
+  }
+  W32 (SND_ABOX + 0x290, 0);                                         // SIFS_CNT0 (UAIF master)
+  W32 (SND_ABOX + 0x40, (R32 (SND_ABOX + 0x40) & ~(0xFU << 8)) | (1U << 8));   // ROUTE_CTRL0: UAIF2 from SIFS0
+  SndDiv (0x1834, 0x1FF, 11);                                        // UAIF2 6.144 MHz
+  W32 (SND_UAIF_CTRL0, (R32 (SND_UAIF_CTRL0) & ~(BIT2 | BIT0)) | BIT2 | BIT0);
+  W32 (SND_UAIF_CTRL1, 0x1BCDF7DF);                                  // DSP_A, 4 slots x 32 bits
+  for (i = 0; i < 4; i++) {                                          // gpb1-0..3: aud-i2s2 (function 2, no pull)
+    GpioFunc (SND_GPB1, i, 2);
+    W32 (SND_GPB1 + 8, R32 (SND_GPB1 + 8) & ~(0xFU << (i * 4)));
+  }
+  W32 (SND_RDMA (0x18), 0x800000);
+  W32 (SND_RDMA (0x1C), 0x10000);
+  W32 (SND_RDMA (0x24), 0x3);
+  W32 (SND_RDMA (0x00), (((1U << 3) | 1U) << 8) | (4U << 19));      // 16-bit stereo, burst 4
+  W32 (SND_RDMA (0x08), (UINT32)Buf);
+  W32 (SND_RDMA (0x0C), (UINT32)Buf + SND_RING_BYTES);
+  W32 (SND_RDMA (0x10), 4096);
+  W32 (SND_RDMA (0x14), (UINT32)Buf);
+  Log (L"ABOX routed: ROUTE0 %x UAIF2 %x %x; RDMA3 ring %lx\n", R32 (SND_ABOX + 0x40), R32 (SND_UAIF_CTRL0), R32 (SND_UAIF_CTRL1), Buf);
+
+  // 6. the amplifiers
+  GpioOut (SND_GPB2, 4, 0);
+  GpioOut (SND_GPB2, 5, 0);
+  gBS->Stall (2000);
+  GpioOut (SND_GPB2, 4, 1);
+  GpioOut (SND_GPB2, 5, 1);
+  gBS->Stall (3000);
+  I2cLine (I2C_SCL, TRUE);
+  I2cLine (I2C_SDA, TRUE);
+  Log (L"I2C lines: SCL %u SDA %u (both should be 1)\n", (R32 (SND_GPP4 + 4) >> I2C_SCL) & 1, (R32 (SND_GPP4 + 4) >> I2C_SDA) & 1);
+  Top = AmpPrepare (0x41, 0);
+  Bot = AmpPrepare (0x40, 1);
+  if (!Top && !Bot) {
+    Log (L"no amplifier: stopping\n");
+    return;
+  }
+
+  // 7. start: UAIF2, RDMA3; does the DMA move?
+  W32 (SND_UAIF_CTRL0, R32 (SND_UAIF_CTRL0) | 1);
+  W32 (SND_RDMA (0), R32 (SND_RDMA (0)) | 1);
+  for (i = 0; i < 6; i++) {
+    gBS->Stall (5000);
+    St = R32 (SND_RDMA (0x30));
+    Pos[i] = ((((St >> 12) & 0xFFFF) << 4) + (St & 0xFFF)) % SND_RING_BYTES / 4;
+  }
+  Log (L"RDMA3 CTRL0 %x STATUS %x; frames %u %u %u %u %u %u; UAIF2 STATUS %x\n", R32 (SND_RDMA (0)), St,
+       Pos[0], Pos[1], Pos[2], Pos[3], Pos[4], Pos[5], R32 (SND_UAIF_STATUS));
+
+  // 8. the amplifiers up, the volume, 3 s of tone, then all off
+  Vol = (UINT32)(-(INT32)Below) & 0x7FF;
+  if (Top && AmpUp (0x41)) {
+    AmpUpd (0x41, 0x6000, 0x7FFU << 3, Vol << 3);
+  }
+  if (Bot && AmpUp (0x40)) {
+    AmpUpd (0x40, 0x6000, 0x7FFU << 3, Vol << 3);
+  }
+  Log (L"playing 3 s of 1 kHz (-20 dBFS, amplifiers 24 dB under full) ...\n");
+  gBS->Stall (3000000);
+  St = R32 (SND_RDMA (0x30));
+  Log (L"after 3 s: RDMA3 STATUS %x UAIF2 STATUS %x\n", St, R32 (SND_UAIF_STATUS));
+  if (Top) {
+    AmpDown (0x41);
+  }
+  if (Bot) {
+    AmpDown (0x40);
+  }
+  W32 (SND_RDMA (0), R32 (SND_RDMA (0)) & ~1U);
+  W32 (SND_UAIF_CTRL0, R32 (SND_UAIF_CTRL0) & ~1U);
+  gBS->FreePages (Buf, EFI_SIZE_TO_PAGES (SND_RING_BYTES));
+  Log (L"sound test done\n");
+}
+
 //
 // "usbtest" (one-shot): is USB (DWC3, HSI0 = S2MPU instance 23) behind an S2MPU we can grant
 // to? Granting all RAM to it in "wifi boot" hung the boot (or took minutes), so: one granule
@@ -1274,6 +1811,11 @@ R8sProbeMain (
   }
   Log (L"\nPMU PCIE0 PHY control (0x718) %08x; sysreg %08x %08x\n", R32 (PMU_BASE + PMU_PCIE0_PHY),
        R32 (PCIE_SYSREG), R32 (PCIE_SYSREG + 0xC));
+
+  if (AsciiStrStr (Mode, "sndtest") != NULL) {
+    SndTest (Ipc);
+    goto Done;
+  }
 
   if (!Wifi) {
     Log (L"Read-only run done. Run Probe-Wifi.ps1 -Mode wifi for the bring-up.\n");
