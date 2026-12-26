@@ -131,7 +131,8 @@ typedef struct _DEVICE_CONTEXT {
     UCHAR           CcStat;         /* last seen, 0xFF = not read yet */
     BOOLEAN         UsbcOk;
     ULONG           OtgOn;          /* times the 5 V output was switched on */
-    BOOLEAN         ForceOtg;       /* registry ForceOtg = 1: 5 V out unless a charger/PC is seen */
+    BOOLEAN         ForceOtg;
+    BOOLEAN         Boosting;       /* 5 V output on (OTG) */       /* registry ForceOtg = 1: 5 V out unless a charger/PC is seen */
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetContext)
@@ -392,6 +393,11 @@ Refresh(PDEVICE_CONTEXT Ctx)
         } else {
             r.Online = (BOOLEAN)(r.mA > 0);
             r.Charging = r.Online;
+        }
+        if (Ctx->Boosting && r.mA <= 0) {
+            /* Our own 5 V on the port (OTG) reads as a valid input: not a charger. */
+            r.Online = FALSE;
+            r.Charging = FALSE;
         }
     }
 
@@ -738,6 +744,7 @@ UsbcPoll(PDEVICE_CONTEXT Ctx)
      */
     src = (BOOLEAN)(cc == CC_SOURCE || (Ctx->ForceOtg && cc != CC_SINK));
     mode = UsbcSetMode(Ctx, src);
+    Ctx->Boosting = src;
     if (src) {
         Ctx->OtgOn++;
         KeStallExecutionProcessor(100 * 1000);      /* 5 V up before the switch closes */
