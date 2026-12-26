@@ -7,6 +7,8 @@ reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RWOA0007\0\Device Parameters"
 echo === USB devices === >> %O%
 pnputil /enum-devices /connected /class USB /problem >> %O% 2>&1
 pnputil /enum-devices /class USB >> %O% 2>&1
+echo === every USB / HID device (Get-PnpDevice) === >> %O%
+powershell -NoProfile -Command "Get-PnpDevice | Where-Object { $_.InstanceId -match '^(USB|HID)' } | Format-List FriendlyName,InstanceId,Status,Problem,Class" >> %O% 2>&1
 echo === USB events === >> %O%
 wevtutil qe System /q:"*[System[Provider[@Name='USBXHCI' or @Name='USBHUB3' or @Name='Microsoft-Windows-Kernel-PnP']]]" /c:40 /rd:true /f:text >> %O% 2>&1
 echo Saved %O%. Next: TWRP, then Pull-Logs.ps1 on the PC.
