@@ -1923,7 +1923,8 @@ ClockSetup (
   };
   UINT32      Cmd[4], i;
   EFI_STATUS  Status;
-  BOOLEAN     Perf = AsciiStrStr (Mode, "perf") != NULL, M5 = AsciiStrStr (Mode, "perfm5") != NULL;
+  BOOLEAN     Perf = AsciiStrStr (Mode, "perf") != NULL, Max = AsciiStrStr (Mode, "perfmax") != NULL;
+  BOOLEAN     M5 = Max || (AsciiStrStr (Mode, "perfm5") != NULL);
 
   if (!AcpmOpenDvfs ()) {
     Log (L"clocks: no ACPM DVFS channel\n");
@@ -1944,12 +1945,22 @@ ClockSetup (
     if ((Set[i].Domain == 4) && !M5) {
       continue;
     }
-    Cmd[0] = Set[i].Domain; Cmd[1] = Set[i].Khz; Cmd[2] = 0 /* FREQ_REQ */; Cmd[3] = 0;
+    {
+      // "perfmax": Jesvi-iOS's frame floor (gov_frame_khz: "the window server's frame is CPU work") for the big
+      // cores, A76 2106 and M5 1898 (under the S20 FE mainline port's 2002 cap; no MINLOCK above 2106 needed).
+      UINT32  Khz = Set[i].Khz;
+      if (Max && (Set[i].Domain == 3)) {
+        Khz = 2106000;
+      } else if (Max && (Set[i].Domain == 4)) {
+        Khz = 1898000;
+      }
+      Cmd[0] = Set[i].Domain; Cmd[1] = Khz; Cmd[2] = 0 /* FREQ_REQ */; Cmd[3] = 0;
+    }
     Status = AcpmDvfs (Cmd);
     gBS->Stall (2000);
     Cmd[0] = Set[i].Domain; Cmd[1] = 0; Cmd[2] = 1; Cmd[3] = 0;
     (void)AcpmDvfs (Cmd);
-    Log (L"clocks: %s asked %d kHz (%r): now %d kHz\n", Set[i].Name, Set[i].Khz, Status, Cmd[1]);
+    Log (L"clocks: %s asked (%r)%s\n", Set[i].Name, Status, (Max && ((Set[i].Domain == 3) || (Set[i].Domain == 4))) ? L" perfmax" : L"");
   }
   GpuClockLog ();
   if (mQuiet) {

@@ -91,3 +91,9 @@ EA8079, S6E3FC3): no panel command is sent.
 
 Logs (S:\gpu.cmd): `PanelHz`, `Hz120`, `Wd_VsyncTeHits/Miss`, `Wd_Scan*`, `T_Big/T_Mid/T_Little/T_G3d`,
 `Clk*Khz`, `ThermalSteps`, `ThermalStatus`; the UEFI log has `clocks:` lines and `DPU: panel refresh`.
+
+`-PerfMax` (with `-Perf`): the big cores at Jesvi-iOS's frame floor, A76 2106 and M5 1898 MHz (the desktop's frame
+is processor work). With `S:\gpuv.cmd T` a hot step (90 C) drops to A55 1053, A76 1482, M5 1196, GPU 455 and comes
+back to `-Perf -PerfM5`'s clocks below 80 C. The 8-core UEFI also gives Windows the cores' efficiency classes
+(A55 0, A76 1, M5 2; `noeff` in r8s-cores.cfg leaves them at 0). 2026-12-27, -Perf -PerfM5, 120 Hz, classes:
+best second 120 fps; busy seconds 9 smooth, 21 medium, 48 slow (at 120 Hz "slow" is under 72 fps).

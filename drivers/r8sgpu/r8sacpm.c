@@ -127,11 +127,12 @@ static void FreqReq(ULONG Domain, ULONG Khz)
     (void)AcpmSend(&gDvfs, c);
 }
 
-/* Perf: what Probe-Wifi -Perf sets (R8sProbe ClockSetup); Safe: Jesvi-iOS's hot step. CL2 (M5) is left alone:
- * the driver cannot tell whether -PerfM5 raised it. */
+/* Perf: what Probe-Wifi -Perf -PerfM5 sets (R8sProbe ClockSetup), the clocks a cool-down comes back to (also after
+ * -PerfMax: back at these, not at its 2106/1898); Safe: Jesvi-iOS's hot step. The M5s are in: they are the hottest
+ * (Jesvi: 89 C at their top). Without -PerfM5 they sit at 266 MHz and never get near 90 C. */
 static const struct { ULONG Domain; PCWSTR Name; ULONG Safe; ULONG Perf; } kDom[] = {
     { 2, L"ClkCl0Khz", 1053000, 1456000 }, { 3, L"ClkCl1Khz", 1482000, 1794000 },
-    { 10, L"ClkG3dKhz", 455000, 572000 },
+    { 4, L"ClkCl2Khz", 1196000, 1586000 }, { 10, L"ClkG3dKhz", 455000, 572000 },
 };
 
 static KSTART_ROUTINE ThermalThread;
@@ -152,8 +153,10 @@ static VOID ThermalThread(PVOID Ctx)
         start[d] = 0;
     while (KeWaitForSingleObject(&gStop, Executive, KernelMode, FALSE, &second) == STATUS_TIMEOUT) {
         LONG t[4], worst = MINLONG;
-        if (!perfKnown) {
-            BOOLEAN perf = MwGpuClkHzNow(A) >= 500000000u;
+        /* A->GpuClk is read from the PLL at StartDevice (MapGpu), which comes after AddDevice started this thread:
+         * the earlier versions looked a second in, before it, and always found "no -Perf". 5 s in, it is set. */
+        if (!perfKnown && tick >= 5 && A->GpuClk != 0) {
+            BOOLEAN perf = A->GpuClk >= 500000000u;
             for (ULONG d = 0; d < ARRAYSIZE(kDom); d++)
                 start[d] = perf ? kDom[d].Perf : 0;
             MwLog(A, L"ThermalPerf", perf);
