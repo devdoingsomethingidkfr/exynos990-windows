@@ -2618,6 +2618,8 @@ CamFrame (
                                  0x17110000, 0x1000, 0x17140000, 0x1000 };
   EFI_PHYSICAL_ADDRESS  Buf = 0xFFFFFFFF;
   UINTN                 Size = F->Stride * F->H, Total = Size + 2 * CF_GUARD, Pages = EFI_SIZE_TO_PAGES (Total), i, t;
+  CAM_FRAME             G;
+  UINT32                RouteSave = 0, Stuck = 0, DmaErr = 0, Fro = 0;
   UINT32                Csi4, Csi8, Csi704, Csi600, Csi690, Sys, Mux, Div, Qch, Irq, CsiIrq, CsiErr, Fc0, Fc1, PhyOr, PhyAnd, Ms;
   UINT32                Lines = F->Lines0, Gain = F->Gain0, Changed, Worst, Mean, P99, GuardBad, Scale;
   UINT8                 *P, *Keep = NULL;
@@ -2663,7 +2665,8 @@ CamFrame (
     return;
   }
 
-  Status = gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, Pages, &Buf);
+  // Reserved memory: if a DMA ever fails to stop, Windows must never get these pages.
+  Status = gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType, Pages, &Buf);
   if (EFI_ERROR (Status)) {
     Log (L"  no buffer below 4 GB: %r\n", Status);
     return;
@@ -2693,7 +2696,27 @@ CamFrame (
        Csi4, Csi8, Csi704, Sys, R32 (F->Phy + 0x100), R32 (CF_CMU_CSIS + 0x3058), R32 (CF_CMU_CSIS + 0x3060), R32 (CF_CMU_CSIS + 0x3064),
        R32 (CF_CMU_CSIS + 0x3078), R32 (CF_CMU_CSIS + 0x307C), R32 (CF_PMU + 0x730));
 
+  RouteSave = R32 (0x1702041C);
   for (t = 0; t < CF_TRIES; t++) {
+    // The front alternates WDMA2 (proven by the rear; mux 0x1702041C = 1 takes CSIS1) and its DT's WDMA1:
+    // run 6 got a DMA FIFO-full error (DMA_ERROR, Samsung: CSIS_ERR_DMA_DMAFIFO_FULL) on WDMA1.
+    G = *F;
+    if (!F->Cphy && ((t % 2) == 0)) {
+      G.Vc = 0x170C3000; G.Route = 0x1702041C; G.RouteVal = 1;
+    }
+    if (Stuck & (1U << ((G.Vc >> 12) & 7))) {
+      Log (L"  try %d: WDMA at %lx did not stop earlier: skipped\n", t + 1, G.Vc);
+      continue;
+    }
+    if (!Stopped) {                                  // the last buffer stays reserved; take a new one
+      Buf = 0xFFFFFFFF;
+      if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType, Pages, &Buf))) {
+        Log (L"  no new buffer: stop\n");
+        break;
+      }
+      P = (UINT8 *)(UINTN)Buf + CF_GUARD;
+      Stopped = TRUE;
+    }
     SetMem (P - CF_GUARD, Total, 0xA5);
     WriteBackInvalidateDataCacheRange (P - CF_GUARD, Total);
     CfExposure (F, Addr, Lines, Gain);
@@ -2728,11 +2751,16 @@ CamFrame (
       W32 (F->Csis + 0x14, R32 (F->Csis + 0x14));
       W32 (F->Csis + 0x1C, R32 (F->Csis + 0x1C));
       CsiIrq = 0; CsiErr = 0;
-      CfDmaArm (F, (UINT32)(UINTN)P);
+      CfDmaArm (&G, (UINT32)(UINTN)P);
       Armed = TRUE;
       CfStream (F, Addr, TRUE);
+      DmaErr = 0;
       for (Ms = 0; Ms < 1000; Ms++) {
-        Irq |= R32 (F->Vc + 0x400 + 8);
+        Irq |= R32 (G.Vc + 0x400 + 8);
+        if ((Irq & BIT12) && (DmaErr == 0)) {
+          DmaErr = R32 (G.Vc + 0x400 + 0x18) | BIT31;
+          Fro = R32 (G.Vc + 0x400 + 0x24);
+        }
         CsiIrq |= R32 (F->Csis + 0x14);
         CsiErr |= R32 (F->Csis + 0x1C);
         if (Irq & (BIT8 | BIT12)) {
@@ -2747,23 +2775,25 @@ CamFrame (
            L"CMN %08x, PHY ctrl %08x)\n", t + 1, F->Settle[t], PhyOr, PhyAnd, CsiIrq, CsiErr, R32 (F->Csis + 4), R32 (F->Csis + 0x704));
       continue;
     }
-    Stopped = CfDmaStop (F);
+    Stopped = CfDmaStop (&G);
+    if (Irq & BIT12) {
+      Log (L"  try %d: WDMA %lx error (FIFO full): irq %08x, error code %08x, dropped %08x, after %d ms\n",
+           t + 1, G.Vc, Irq, DmaErr & ~BIT31, Fro, Ms);
+    }
     if (!Stopped) {
-      Log (L"  try %d: the DMA did NOT stop (DMA irq %08x, error %08x, CSIS src0 %08x src1 %08x): buffer kept, no more tries\n",
-           t + 1, Irq, R32 (F->Vc + 0x400 + 0x18), CsiIrq, CsiErr);
-      break;
+      Log (L"  try %d: WDMA %lx did NOT stop (CSIS src0 %08x src1 %08x): its buffer stays reserved\n", t + 1, G.Vc, CsiIrq, CsiErr);
+      Stuck |= 1U << ((G.Vc >> 12) & 7);
+      continue;
     }
     CfLook (F, P, &Changed, &Worst, &Mean, &P99);
     for (i = 0, GuardBad = 0; i < CF_GUARD; i++) {
       GuardBad += ((P - CF_GUARD)[i] != 0xA5) + (P[Size + i] != 0xA5);
     }
     Clean = (Irq & BIT8) && !(Irq & BIT12) && (Changed > Size / 10 * 9) && (Worst < 40) && (GuardBad == 0);
-    if (Irq & BIT12) {
-      Log (L"  try %d: DMA error %08x\n", t + 1, R32 (F->Vc + 0x400 + 0x18));
-    }
-    Log (L"  try %d: settle %d, exposure %d lines x%d.%02d: %a after %d ms (DMA irq %08x, CSIS src0 %08x src1 %08x), "
+
+    Log (L"  try %d: WDMA %lx, settle %d, exposure %d lines x%d.%02d: %a after %d ms (DMA irq %08x, CSIS src0 %08x src1 %08x), "
          L"%d bytes, worst lane %d%% zero, level %d / p99 %d -> %a\n",
-         t + 1, F->Settle[t], Lines, Gain / 16, (Gain % 16) * 100 / 16, (Irq & BIT8) ? "frame done" : "no frame end", Ms, Irq, CsiIrq,
+         t + 1, G.Vc, F->Settle[t], Lines, Gain / 16, (Gain % 16) * 100 / 16, (Irq & BIT8) ? "frame done" : "no frame end", Ms, Irq, CsiIrq,
          CsiErr, Changed, Worst, Mean, P99, Clean ? "clean" : "BAD");
     if (Clean && (Keep != NULL)) {
       CopyMem (Keep, P, Size);
@@ -2801,6 +2831,9 @@ CamFrame (
   }
 
   W32 (F->Csis + 4, R32 (F->Csis + 4) & ~1U);
+  if (Stuck == 0) {
+    W32 (0x1702041C, RouteSave);
+  }
   W32 (CF_CMU_CSIS + F->Qch, Qch);
   W32 (CF_CMU_TOP + 0x1848, Div);
   W32 (CF_CMU_TOP + 0x104C, Mux);
