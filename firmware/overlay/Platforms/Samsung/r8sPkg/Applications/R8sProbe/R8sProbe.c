@@ -2607,6 +2607,205 @@ CfLook (CONST CAM_FRAME *F, UINT8 *P, UINT32 *Changed, UINT32 *WorstLane, UINT32
   *P99 = (x * 4 > 64) ? (x * 4 - 64) : 0;
 }
 
+// The main camera's autofocus actuator: AK7377 (r8s DT is-actuator@0C "wide AF", product id at 0xF3 = 0x0E/0x13/0x00)
+// on its own I2C bus, hsi2c24 = gpp8-0 (SCL) / gpp8-1 (SDA), powered by the main camera's AF LDO (gpp2-6) and
+// VDD_VM_2.8V_OIS, which the camera test already switched on. Samsung's is-actuator-ak737x.c: CONT1 0x02 = 0x40
+// standby, 0x00 active, 0x20 sleep; position 9 bits: 0x00 = pos >> 1, 0x01 = (pos & 1) << 7.
+#define AF_BANK  (CAM_PERIC1 + 0x60)
+#define AF_ADDR  0x0C
+
+STATIC UINTN    mAfSaveBank;
+STATIC UINT32   mAfSaveScl, mAfSaveSda;
+
+STATIC VOID
+AfBus (BOOLEAN On)
+{
+  if (On) {
+    mAfSaveBank = mI2cBank; mAfSaveScl = mI2cScl; mAfSaveSda = mI2cSda;
+    mI2cBank = AF_BANK; mI2cScl = 0; mI2cSda = 1;
+    I2cLine (mI2cScl, TRUE);
+    I2cLine (mI2cSda, TRUE);
+  } else {
+    mI2cBank = mAfSaveBank; mI2cScl = mAfSaveScl; mI2cSda = mAfSaveSda;
+  }
+}
+
+STATIC BOOLEAN
+AfW (UINT8 Reg, UINT8 Val)
+{
+  BOOLEAN  Ok;
+  I2cStart ();
+  Ok = I2cByte (AF_ADDR << 1) && I2cByte (Reg) && I2cByte (Val);
+  I2cStop ();
+  return Ok;
+}
+
+STATIC BOOLEAN
+AfR (UINT8 Reg, UINT8 *Val)
+{
+  BOOLEAN  Ok;
+  I2cStart ();
+  Ok = I2cByte (AF_ADDR << 1) && I2cByte (Reg);
+  if (Ok) {
+    I2cStart ();
+    Ok = I2cByte ((AF_ADDR << 1) | 1);
+    if (Ok) {
+      *Val = I2cRead (TRUE);
+    }
+  }
+  I2cStop ();
+  return Ok;
+}
+
+STATIC BOOLEAN
+CamAfInit (VOID)
+{
+  UINT8    Id = 0xFF;
+  BOOLEAN  Ok;
+
+  AfBus (TRUE);
+  Log (L"  AF bus gpp8: SCL %d SDA %d\n", (R32 (mI2cBank + 4) >> mI2cScl) & 1, (R32 (mI2cBank + 4) >> mI2cSda) & 1);
+  Ok = AfW (0x02, 0x40);                             // standby
+  gBS->Stall (2000);
+  Ok = Ok && AfR (0xF3, &Id);
+  Log (L"  AF actuator AK737x at 0x0C: %a, product id %02x\n", Ok ? "answers" : "SILENT", Id);
+  if (Ok) {
+    Ok = AfW (0x00, 250 >> 1) && AfW (0x01, (250 & 1) << 7) && AfW (0x02, 0x00);    // Samsung's first position, active
+    gBS->Stall (20000);
+  }
+  AfBus (FALSE);
+  return Ok;
+}
+
+STATIC VOID
+CamAfMove (UINT32 Pos)
+{
+  AfBus (TRUE);
+  AfW (0x00, (UINT8)((Pos & 0x1FF) >> 1));
+  AfW (0x01, (UINT8)((Pos & 1) << 7));
+  AfBus (FALSE);
+  gBS->Stall (30000);                                // let the lens settle
+}
+
+STATIC VOID
+CamAfOff (VOID)
+{
+  // Samsung's soft landing (vendor_soft_landing_list 80, 30 ms, 8, 30 ms), then sleep
+  CamAfMove (80);
+  CamAfMove (8);
+  AfBus (TRUE);
+  AfW (0x02, 0x20);
+  AfBus (FALSE);
+}
+
+// Sharpness: the centre half of the picture, every 4th line, the difference between same-colour pixels two apart
+// (8-bit tops of the RAW10 pixels), divided by the brightness so exposure does not count.
+STATIC UINT32
+CfSharp (CONST CAM_FRAME *F, CONST UINT8 *P)
+{
+  UINT64  Sum = 0, Lev = 0;
+  UINT32  y, g, G0 = F->W / 16, G1 = F->W / 4 - F->W / 16;
+  for (y = F->H / 4; y < F->H * 3 / 4; y += 4) {
+    CONST UINT8  *R = P + y * F->Stride;
+    for (g = G0; g < G1; g++) {
+      CONST UINT8  *B = R + g * 5;
+      Sum += (B[0] > B[2] ? B[0] - B[2] : B[2] - B[0]) + (B[1] > B[3] ? B[1] - B[3] : B[3] - B[1]);
+      Lev += B[0] + B[1] + B[2] + B[3];
+    }
+  }
+  return (UINT32)((Sum * 100000) / (Lev + 1));
+}
+
+typedef struct {
+  CONST CAM_FRAME  *F;
+  CAM_FRAME        G;
+  UINT8            Addr, *P;
+  UINTN            Size, Total;
+  UINT32           Csi4, Csi8, Csi704, Csi600, Csi690, Sys;
+  UINT32           Changed, Worst, Mean, P99, Sharp;
+  BOOLEAN          Clean;
+} CF_CTX;
+
+// One capture: exposure, receiver, link check, DMA armed between frames, one frame, look at it.
+// 0 = captured (X->Clean says whether usable), 1 = no link, 2 = the DMA did not stop (its buffer must stay).
+STATIC UINTN
+CfShot (CF_CTX *X, UINT32 Try, UINT8 Settle, UINT32 Lines, UINT32 Gain)
+{
+  CONST CAM_FRAME  *F = X->F;
+  UINT8            *P = X->P;
+  UINT32           Fc0, Fc1, PhyOr = 0, PhyAnd = 0xFFFFFFFF, Irq = 0, CsiIrq = 0, CsiErr = 0, DmaErr = 0, Fro = 0, Ms = 0, GuardBad;
+  UINTN            i;
+
+  SetMem (P - CF_GUARD, X->Total, 0xA5);
+  WriteBackInvalidateDataCacheRange (P - CF_GUARD, X->Total);
+  CfExposure (F, X->Addr, Lines, Gain);
+  CfRxSetup (F, X->Csi4, X->Csi8, X->Csi704, X->Csi600, X->Csi690, X->Sys, Settle);
+  // The link first (stream on, the CSIS's VC0 frame counter 0x500 must move), so a dead link never leaves a DMA armed.
+  W32 (F->Csis + 0x14, R32 (F->Csis + 0x14));
+  W32 (F->Csis + 0x1C, R32 (F->Csis + 0x1C));
+  Fc0 = R32 (F->Csis + 0x500);
+  if (!CfStream (F, X->Addr, TRUE)) {
+    Log (L"  try %d: stream on refused\n", Try);
+  }
+  for (i = 0; i < 400; i++) {
+    UINT32  Ps = R32 (F->Csis + 0x700);
+    PhyOr |= Ps; PhyAnd &= Ps;
+    CsiIrq |= R32 (F->Csis + 0x14);
+    CsiErr |= R32 (F->Csis + 0x1C);
+    if (R32 (F->Csis + 0x500) != Fc0) {
+      break;
+    }
+    gBS->Stall (1000);
+  }
+  Fc1 = R32 (F->Csis + 0x500);
+  CfStream (F, X->Addr, FALSE);
+  if (Fc1 == Fc0) {
+    Log (L"  try %d: settle %d: NO frames on the link in 400 ms (PHY status or %08x and %08x, CSIS src0 %08x src1 %08x, "
+         L"CMN %08x, PHY ctrl %08x)\n", Try, Settle, PhyOr, PhyAnd, CsiIrq, CsiErr, R32 (F->Csis + 4), R32 (F->Csis + 0x704));
+    return 1;
+  }
+  // Arm the DMA between frames (the front's frame has almost no gap; armed mid-frame it errs and never stops).
+  gBS->Stall (60000);
+  W32 (F->Csis + 0x14, R32 (F->Csis + 0x14));
+  W32 (F->Csis + 0x1C, R32 (F->Csis + 0x1C));
+  CsiIrq = 0; CsiErr = 0;
+  CfDmaArm (&X->G, (UINT32)(UINTN)P);
+  CfStream (F, X->Addr, TRUE);
+  for (Ms = 0; Ms < 1000; Ms++) {
+    Irq |= R32 (X->G.Vc + 0x400 + 8);
+    if ((Irq & BIT12) && (DmaErr == 0)) {
+      DmaErr = R32 (X->G.Vc + 0x400 + 0x18) | BIT31;
+      Fro = R32 (X->G.Vc + 0x400 + 0x24);
+    }
+    CsiIrq |= R32 (F->Csis + 0x14);
+    CsiErr |= R32 (F->Csis + 0x1C);
+    if (Irq & (BIT8 | BIT12)) {
+      break;
+    }
+    gBS->Stall (1000);
+  }
+  CfStream (F, X->Addr, FALSE);
+  if (Irq & BIT12) {
+    Log (L"  try %d: WDMA %lx error (FIFO full): irq %08x, error code %08x, dropped %08x, after %d ms\n",
+         Try, X->G.Vc, Irq, DmaErr & ~BIT31, Fro, Ms);
+  }
+  if (!CfDmaStop (&X->G)) {
+    Log (L"  try %d: WDMA %lx did NOT stop (CSIS src0 %08x src1 %08x): its buffer stays reserved\n", Try, X->G.Vc, CsiIrq, CsiErr);
+    return 2;
+  }
+  CfLook (F, P, &X->Changed, &X->Worst, &X->Mean, &X->P99);
+  for (i = 0, GuardBad = 0; i < CF_GUARD; i++) {
+    GuardBad += ((P - CF_GUARD)[i] != 0xA5) + (P[X->Size + i] != 0xA5);
+  }
+  X->Clean = (Irq & BIT8) && !(Irq & BIT12) && (X->Changed > X->Size / 10 * 9) && (X->Worst < 40) && (GuardBad == 0);
+  X->Sharp = X->Clean ? CfSharp (F, P) : 0;
+  Log (L"  try %d: WDMA %lx, settle %d, exposure %d lines x%d.%02d: %a after %d ms (DMA irq %08x, CSIS src0 %08x src1 %08x), "
+       L"%d bytes, worst lane %d%% zero, level %d / p99 %d -> %a\n",
+       Try, X->G.Vc, Settle, Lines, Gain / 16, (Gain % 16) * 100 / 16, (Irq & BIT8) ? "frame done" : "no frame end", Ms, Irq, CsiIrq,
+       CsiErr, X->Changed, X->Worst, X->Mean, X->P99, X->Clean ? "clean" : "BAD");
+  return 0;
+}
+
 STATIC
 VOID
 CamFrame (
@@ -2619,12 +2818,12 @@ CamFrame (
                                  0x17110000, 0x1000, 0x17140000, 0x1000 };
   EFI_PHYSICAL_ADDRESS  Buf = 0xFFFFFFFF;
   UINTN                 Size = F->Stride * F->H, Total = Size + 2 * CF_GUARD, Pages = EFI_SIZE_TO_PAGES (Total), i, t;
-  CAM_FRAME             G;
-  UINT32                RouteSave = 0, Stuck = 0, DmaErr = 0, Fro = 0;
-  UINT32                Csi4, Csi8, Csi704, Csi600, Csi690, Sys, Mux, Div, Qch, Irq, CsiIrq, CsiErr, Fc0, Fc1, PhyOr, PhyAnd, Ms;
-  UINT32                Lines = F->Lines0, Gain = F->Gain0, Changed, Worst, Mean, P99, GuardBad, Scale;
+  CF_CTX                X;
+  UINT32                RouteSave = 0, Stuck = 0;
+  UINT32                Csi4, Csi8, Csi704, Csi600, Csi690, Sys, Mux, Div, Qch;
+  UINT32                Lines = F->Lines0, Gain = F->Gain0, Mean, P99, Scale;
   UINT8                 *P, *Keep = NULL;
-  BOOLEAN               Stopped = TRUE, Good = FALSE, Clean, Armed;
+  BOOLEAN               Stopped = TRUE, Good = FALSE, Clean;
   EFI_STATUS            Status;
   UINT8                 Kept = 0;              // 0 nothing, 1 a damaged capture, 2 a clean one
   STATIC CONST CHAR16   *KeptName[] = { L"none", L"damaged: no clean capture", L"clean", L"clean, exposure not settled" };
@@ -2698,15 +2897,17 @@ CamFrame (
        R32 (CF_CMU_CSIS + 0x3078), R32 (CF_CMU_CSIS + 0x307C), R32 (CF_PMU + 0x730));
 
   RouteSave = R32 (0x1702041C);
+  X.F = F; X.Addr = Addr; X.P = P; X.Size = Size; X.Total = Total;
+  X.Csi4 = Csi4; X.Csi8 = Csi8; X.Csi704 = Csi704; X.Csi600 = Csi600; X.Csi690 = Csi690; X.Sys = Sys;
   for (t = 0; t < CF_TRIES; t++) {
-    // The front alternates WDMA2 (proven by the rear; mux 0x1702041C = 1 takes CSIS1) and its DT's WDMA1:
-    // run 6 got a DMA FIFO-full error (DMA_ERROR, Samsung: CSIS_ERR_DMA_DMAFIFO_FULL) on WDMA1.
-    G = *F;
-    if (!F->Cphy && ((t % 2) == 1)) {                 // the DT's WDMA1 as the fallback (run 6: FIFO full there)
-      G.Vc = 0x170C2000; G.Route = 0x17020418; G.RouteVal = 1;
+    // The front alternates WDMA2 (proven by the rear; mux 0x1702041C = 1 takes CSIS1) and its DT's WDMA1 (run 6:
+    // DMA FIFO full there).
+    X.G = *F;
+    if (!F->Cphy && ((t % 2) == 1)) {
+      X.G.Vc = 0x170C2000; X.G.Route = 0x17020418; X.G.RouteVal = 1;
     }
-    if (Stuck & (1U << ((G.Vc >> 12) & 7))) {
-      Log (L"  try %d: WDMA at %lx did not stop earlier: skipped\n", t + 1, G.Vc);
+    if (Stuck & (1U << ((X.G.Vc >> 12) & 7))) {
+      Log (L"  try %d: WDMA at %lx did not stop earlier: skipped\n", t + 1, X.G.Vc);
       continue;
     }
     if (!Stopped) {                                  // the last buffer stays reserved; take a new one
@@ -2715,91 +2916,23 @@ CamFrame (
         Log (L"  no new buffer: stop\n");
         break;
       }
-      P = (UINT8 *)(UINTN)Buf + CF_GUARD;
+      P = X.P = (UINT8 *)(UINTN)Buf + CF_GUARD;
       Stopped = TRUE;
     }
-    SetMem (P - CF_GUARD, Total, 0xA5);
-    WriteBackInvalidateDataCacheRange (P - CF_GUARD, Total);
-    CfExposure (F, Addr, Lines, Gain);
-    CfRxSetup (F, Csi4, Csi8, Csi704, Csi600, Csi690, Sys, F->Settle[t]);
-    // The link first: stream on and wait for the CSIS's own VC0 frame counter (0x500) to move. Only then the DMA, so
-    // a link that never comes up (the front, run 4: the DMA then never stopped) never leaves a DMA armed.
-    W32 (F->Csis + 0x14, R32 (F->Csis + 0x14));      // old sources (write 1 to clear)
-    W32 (F->Csis + 0x1C, R32 (F->Csis + 0x1C));
-    Fc0 = R32 (F->Csis + 0x500);
-    PhyOr = 0; PhyAnd = 0xFFFFFFFF; Irq = 0; CsiIrq = 0; CsiErr = 0; Armed = FALSE; Ms = 0;
-    if (!CfStream (F, Addr, TRUE)) {
-      Log (L"  try %d: stream on refused\n", t + 1);
-    }
-    for (i = 0; i < 400; i++) {
-      UINT32  Ps = R32 (F->Csis + 0x700);
-      PhyOr |= Ps; PhyAnd &= Ps;
-      CsiIrq |= R32 (F->Csis + 0x14);
-      CsiErr |= R32 (F->Csis + 0x1C);
-      if (R32 (F->Csis + 0x500) != Fc0) {
-        break;
-      }
-      gBS->Stall (1000);
-    }
-    Fc1 = R32 (F->Csis + 0x500);
-    if (Fc1 != Fc0) {
-      Log (L"  try %d: link up after %d ms (frames %x -> %x)\n", t + 1, i, Fc0, Fc1);
-      // Arm the DMA only between frames: the front's frame (2518 lines, 2448 of them picture) has almost no gap,
-      // and a DMA switched on mid-frame flags an error and never stops (run 5: DMA irq 0x1011). So stream off,
-      // arm, stream on again.
-      CfStream (F, Addr, FALSE);
-      gBS->Stall (60000);
-      W32 (F->Csis + 0x14, R32 (F->Csis + 0x14));
-      W32 (F->Csis + 0x1C, R32 (F->Csis + 0x1C));
-      CsiIrq = 0; CsiErr = 0;
-      CfDmaArm (&G, (UINT32)(UINTN)P);
-      Armed = TRUE;
-      CfStream (F, Addr, TRUE);
-      DmaErr = 0;
-      for (Ms = 0; Ms < 1000; Ms++) {
-        Irq |= R32 (G.Vc + 0x400 + 8);
-        if ((Irq & BIT12) && (DmaErr == 0)) {
-          DmaErr = R32 (G.Vc + 0x400 + 0x18) | BIT31;
-          Fro = R32 (G.Vc + 0x400 + 0x24);
-        }
-        CsiIrq |= R32 (F->Csis + 0x14);
-        CsiErr |= R32 (F->Csis + 0x1C);
-        if (Irq & (BIT8 | BIT12)) {
-          break;
-        }
-        gBS->Stall (1000);
-      }
-    }
-    CfStream (F, Addr, FALSE);
-    if (!Armed) {
-      Log (L"  try %d: settle %d: NO frames on the link in 400 ms (PHY status or %08x and %08x, CSIS src0 %08x src1 %08x, "
-           L"CMN %08x, PHY ctrl %08x)\n", t + 1, F->Settle[t], PhyOr, PhyAnd, CsiIrq, CsiErr, R32 (F->Csis + 4), R32 (F->Csis + 0x704));
+    i = CfShot (&X, t + 1, F->Settle[t], Lines, Gain);
+    if (i == 2) {
+      Stopped = FALSE;
+      Stuck |= 1U << ((X.G.Vc >> 12) & 7);
       continue;
     }
-    Stopped = CfDmaStop (&G);
-    if (Irq & BIT12) {
-      Log (L"  try %d: WDMA %lx error (FIFO full): irq %08x, error code %08x, dropped %08x, after %d ms\n",
-           t + 1, G.Vc, Irq, DmaErr & ~BIT31, Fro, Ms);
-    }
-    if (!Stopped) {
-      Log (L"  try %d: WDMA %lx did NOT stop (CSIS src0 %08x src1 %08x): its buffer stays reserved\n", t + 1, G.Vc, CsiIrq, CsiErr);
-      Stuck |= 1U << ((G.Vc >> 12) & 7);
+    if (i == 1) {
       continue;
     }
-    CfLook (F, P, &Changed, &Worst, &Mean, &P99);
-    for (i = 0, GuardBad = 0; i < CF_GUARD; i++) {
-      GuardBad += ((P - CF_GUARD)[i] != 0xA5) + (P[Size + i] != 0xA5);
-    }
-    Clean = (Irq & BIT8) && !(Irq & BIT12) && (Changed > Size / 10 * 9) && (Worst < 40) && (GuardBad == 0);
-
-    Log (L"  try %d: WDMA %lx, settle %d, exposure %d lines x%d.%02d: %a after %d ms (DMA irq %08x, CSIS src0 %08x src1 %08x), "
-         L"%d bytes, worst lane %d%% zero, level %d / p99 %d -> %a\n",
-         t + 1, G.Vc, F->Settle[t], Lines, Gain / 16, (Gain % 16) * 100 / 16, (Irq & BIT8) ? "frame done" : "no frame end", Ms, Irq, CsiIrq,
-         CsiErr, Changed, Worst, Mean, P99, Clean ? "clean" : "BAD");
+    Clean = X.Clean; Mean = X.Mean; P99 = X.P99;
     if (Clean && (Keep != NULL)) {
       CopyMem (Keep, P, Size);
       Kept = 2;
-    } else if ((Keep != NULL) && (Changed > Size / 2) && (Kept == 0)) {
+    } else if ((Keep != NULL) && (X.Changed > Size / 2) && (Kept == 0)) {
       CopyMem (Keep, P, Size);
       Kept = 1;
     }
@@ -2826,6 +2959,59 @@ CamFrame (
         }
       }
     }
+  }
+
+  // Autofocus (rear): Samsung's camera does contrast + phase-detect AF through its ISP; here plain contrast AF:
+  // move the AK7377 lens (0 = infinity .. 511 = macro), take a frame at each step, keep the sharpest.
+  if (F->Cphy && (Kept >= 2) && Stopped && (Stuck == 0) && CamAfInit ()) {
+    UINT32  Pos, Best = 250, BestSharp = 0, Lo, Hi, Step, Pass, Shots = 0;
+    for (Pass = 0; Pass < 2; Pass++) {
+      if (Pass == 0) {
+        Lo = 0; Hi = 480; Step = 40;
+      } else {
+        Lo = (Best > 32) ? Best - 32 : 0; Hi = MIN (Best + 32, 511); Step = 8;
+      }
+      for (Pos = Lo; Pos <= Hi; Pos += Step) {
+        UINT32  r, Try;
+        if ((Pass == 1) && (Pos == Best)) {
+          continue;
+        }
+        CamAfMove (Pos);
+        for (Try = 0; Try < 2; Try++) {              // once more if a trio dropped out
+          X.G = *F;
+          r = CfShot (&X, 100 + Shots++, F->Settle[0], Lines, Gain);
+          if ((r != 0) || X.Clean) {
+            break;
+          }
+        }
+        if (r == 2) {
+          Stopped = FALSE;
+          Stuck |= 1U << ((X.G.Vc >> 12) & 7);
+          break;
+        }
+        if ((r == 0) && X.Clean) {
+          Log (L"  AF lens %d: sharpness %d\n", Pos, X.Sharp);
+          if (X.Sharp > BestSharp) {
+            BestSharp = X.Sharp; Best = Pos;
+          }
+        }
+      }
+      if (Stuck != 0) {
+        break;
+      }
+    }
+    if ((Stuck == 0) && (BestSharp != 0)) {
+      CamAfMove (Best);
+      for (i = 0; i < 3; i++) {
+        X.G = *F;
+        if ((CfShot (&X, 200 + i, F->Settle[0], Lines, Gain) == 0) && X.Clean) {
+          CopyMem (Keep, P, Size);
+          Log (L"  AF: lens at %d (sharpness %d), photo taken there\n", Best, X.Sharp);
+          break;
+        }
+      }
+    }
+    CamAfOff ();
   }
   if (!Good && (Kept == 2)) {
     Kept = 3;
