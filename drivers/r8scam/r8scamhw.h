@@ -20,6 +20,8 @@ VOID     R8sCamStop (VOID);                     // stop streaming and put the se
 // The newest picture as YUY2, Width x Height, Stride bytes a line (any IRQL <= DISPATCH_LEVEL). Grey until the first
 // frame. FALSE if the size is not the camera's.
 BOOLEAN  R8sCamCopyFrame (PUCHAR Dst, ULONG Width, ULONG Height, ULONG Stride);
+// A number in Services\r8scam\Status (PASSIVE_LEVEL only), for the AVStream side's steps.
+VOID     R8sCamLog (PCWSTR Name, ULONG Value);
 
 #ifdef __cplusplus
 }

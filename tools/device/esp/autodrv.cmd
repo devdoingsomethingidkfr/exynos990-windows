@@ -20,7 +20,10 @@ set RC=%errorlevel%
 echo pnputil exit code %RC% >> %L%
 del /f S:\r8s\NEWDRIVERS
 if exist "S:\r8s\dualboot\Restart-To-Android.ps1" if exist "%SystemDrive%\r8s\dualboot" copy /y "S:\r8s\dualboot\Restart-To-Android.ps1" "%SystemDrive%\r8s\dualboot\" >nul
-if "%RC%"=="3010" (
+set REBOOT=0
+if "%RC%"=="3010" set REBOOT=1
+findstr /i /c:"reboot is needed" %L% >nul && set REBOOT=1
+if "%REBOOT%"=="1" (
   echo restarting: pnputil needs a restart >> %L%
   if "%MOUNTED%"=="1" mountvol S: /D
   shutdown /r /t 20 /c "r8s-woa: new drivers installed, restarting in 20 seconds"

@@ -711,6 +711,12 @@ Out:
 
 /* ------------------------------------------------------------------ interface */
 
+VOID
+R8sCamLog (PCWSTR Name, ULONG Value)
+{
+    if (KeGetCurrentIrql () == PASSIVE_LEVEL) Stat (Name, Value);
+}
+
 NTSTATUS
 R8sCamHwInit (VOID)
 {

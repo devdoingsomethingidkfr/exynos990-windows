@@ -226,6 +226,18 @@ Return Value:
             sizeof (KS_FRAME_INFO);
 
     }
+
+    {
+        static ULONG Count = 0;
+        R8sCamLog (L"PinCreates", ++Count);
+        R8sCamLog (L"PinCreateStatus", (ULONG)Status);
+        if (VideoInfoHeader) {
+            R8sCamLog (L"PinWidth", (ULONG)VideoInfoHeader -> bmiHeader.biWidth);
+            R8sCamLog (L"PinHeight", (ULONG)VideoInfoHeader -> bmiHeader.biHeight);
+            R8sCamLog (L"PinFourcc", VideoInfoHeader -> bmiHeader.biCompression);
+            R8sCamLog (L"PinFrameTime100ns", (ULONG)VideoInfoHeader -> AvgTimePerFrame);
+        }
+    }
     return Status;
 }
 
@@ -769,6 +781,20 @@ Return Value:
 
             break;
 
+    }
+
+    //
+    // r8s-woa: what the Camera app asked of the pin, for S:\cam.cmd.
+    //
+    {
+        static ULONG Count = 0;
+        R8sCamLog (L"PinStates", ++Count);
+        R8sCamLog (L"PinLastState", ((ULONG)FromState << 8) | (ULONG)ToState);
+        R8sCamLog (L"PinLastStatus", (ULONG)Status);
+        if (!NT_SUCCESS (Status)) {
+            R8sCamLog (L"PinFailedState", ((ULONG)FromState << 8) | (ULONG)ToState);
+            R8sCamLog (L"PinFailedStatus", (ULONG)Status);
+        }
     }
 
     return Status;
