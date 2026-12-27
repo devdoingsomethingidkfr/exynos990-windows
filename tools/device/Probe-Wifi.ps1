@@ -12,7 +12,7 @@
     -Mode gputest  once: the GPU's power domain on, its clock set through ACPM, the
                  Mali-G77's ID registers logged. Windows then boots with the GPU on.
     -Mode camtest  once: power each camera, give it its clock, read its ID over I2C (logged).
-                 -CamOpts 0..3 (one camera), nomclk, vset, slow, keep, scan (docs/camera.md).
+                 -CamOpts 0..3 (one camera), nomclk, vset, slow, keep, scan, frame (0,frame: one picture from the main camera to \r8s-cam0.raw) (docs/camera.md).
     -Mode boot -Gpu  the normal every-boot mode plus the GPU power-on (needed by r8sgpu.sys).
     -Mode boot -Perf -PerfMax  the big cores faster still: A76 2106, M5 1898 MHz (watch the heat; S:\gpuv.cmd T)
     -Mode boot -Perf  faster clocks every boot: memory 2028 MHz, A55 1456, A76 1794, GPU 572 (-PerfM5: M5 cores 1586 too)
@@ -41,7 +41,7 @@ param(
     [switch]$NoLog,     # with -Mode boot: hide the log device so r8slog.sys does not load (rescue when it stops Windows)
     [switch]$PerfMax,   # with -Perf: Jesvi-iOS's frame clocks for the big cores, A76 2106 and M5 1898 MHz
     [ValidateRange(0, 900)][int]$GpuMhz = 0,  # with -Mode boot: ask ACPM for this GPU clock every boot (0: leave the bootloader's 260 MHz)
-    [ValidateSet("0", "1", "2", "3", "nomclk", "vset", "slow", "keep", "scan")][string[]]$CamOpts = @(),  # camtest variants (docs/camera.md)
+    [ValidateSet("0", "1", "2", "3", "nomclk", "vset", "slow", "keep", "scan", "frame")][string[]]$CamOpts = @(),  # camtest variants (docs/camera.md)
     [ValidateSet("low", "mid", "nodvfs", "noprep", "bus", "gates", "s2mpu", "s2mpuw")][string[]]$GpuOpts = @(),  # GPU power-on variants (docs/gpu.md)
     [switch]$Off,       # remove the cfg (stops "boot" mode)
     [string]$Probe = "",

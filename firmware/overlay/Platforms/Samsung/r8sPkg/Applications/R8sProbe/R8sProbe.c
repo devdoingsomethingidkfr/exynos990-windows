@@ -2226,6 +2226,312 @@ CamMclk (
   }
 }
 
+//
+// Camera stage 2 ("camframe" with "camtest cam0"): one RAW10 frame from the main S5K2LD, saved to \r8s-cam0.raw.
+// Jesvi-iOS's rear-main recipe for the S20's S5K2LD (redwood_camera_s20.c: cam_s20_identify's stream part,
+// cam_s20_cphy_2ld_config, the one-frame test on WDMA2), which Samsung's S20 FE device tree matches register for
+// register (exynos990-r8s_camera.dtsi: rear main on CSIS0, C-PHY, DMA2 0x170C3000, mux 0x1702041C). The sensor reads
+// revision 0xA301 here (2026-12-27), Jesvi's: Samsung's Global_A3, then the 2016x1512 30 fps mode (R8sCam2ld.h).
+// Frame: 2016x1512 RAW10 packed (four pixels in five bytes), lines 2528 bytes apart; the rest of the buffer 0xA5.
+//
+#include "R8sCam2ld.h"
+
+#define CF_PMU       0x15860000
+#define CF_CMU_TOP   0x1A330000
+#define CF_CMU_CSIS  0x17000000
+#define CF_CSIS0     0x17030000
+#define CF_PHY       0x170D1300
+#define CF_BIAS      0x170D1000
+#define CF_SYSREG    0x17020500
+#define CF_DMA       0x170C0000
+#define CF_VC        (CF_DMA + 0x3000)
+#define CF_CMN       (CF_DMA + 0x3400)
+#define CF_ROUTE     0x1702041C
+#define CF_W         2016
+#define CF_H         1512
+#define CF_STRIDE    2528
+#define CF_GUARD     16384
+
+STATIC BOOLEAN
+CamW16 (UINT8 Addr, UINT16 Reg, UINT16 Val)
+{
+  BOOLEAN  Ok;
+  I2cStart ();
+  Ok = I2cByte ((UINT8)(Addr << 1)) && I2cByte ((UINT8)(Reg >> 8)) && I2cByte ((UINT8)Reg) &&
+       I2cByte ((UINT8)(Val >> 8)) && I2cByte ((UINT8)Val);
+  I2cStop ();
+  return Ok;
+}
+
+// Samsung's table walk (is-cis.c / Jesvi's cam_3j1_apply): a burst is one transfer of up to 200 words to its address.
+STATIC BOOLEAN
+CamApply (UINT8 Addr, CONST UINT16 *T, UINTN Pairs)
+{
+  UINTN    i = 0, n;
+  UINT16   BurstReg;
+  BOOLEAN  Ok;
+
+  while (i < Pairs) {
+    UINT16  Reg = T[2 * i], Val = T[2 * i + 1];
+    if (Reg == 0xFFF1) {
+      BurstReg = Val;
+      i++;
+      while ((i < Pairs) && (T[2 * i] == 0xFFF2)) {
+        I2cStart ();
+        Ok = I2cByte ((UINT8)(Addr << 1)) && I2cByte ((UINT8)(BurstReg >> 8)) && I2cByte ((UINT8)BurstReg);
+        for (n = 0; Ok && (n < 200) && (i < Pairs) && (T[2 * i] == 0xFFF2); n++, i++) {
+          Ok = I2cByte ((UINT8)(T[2 * i + 1] >> 8)) && I2cByte ((UINT8)T[2 * i + 1]);
+        }
+        I2cStop ();
+        if (!Ok) {
+          Log (L"  table: burst to %04x refused at pair %d\n", BurstReg, i);
+          return FALSE;
+        }
+      }
+    } else if (Reg == 0xFFF3) {
+      gBS->Stall (Val);
+      i++;
+    } else {
+      if (!CamW16 (Addr, Reg, Val)) {
+        Log (L"  table: write %04x=%04x refused at pair %d\n", Reg, Val, i);
+        return FALSE;
+      }
+      i++;
+    }
+  }
+  return TRUE;
+}
+
+STATIC BOOLEAN
+CfWait (UINTN Reg, UINT32 Mask, UINT32 Want, UINTN Us)
+{
+  for ( ; Us > 0; Us -= 10) {
+    if ((R32 (Reg) & Mask) == Want) {
+      return TRUE;
+    }
+    gBS->Stall (10);
+    if (Us < 10) break;
+  }
+  return (R32 (Reg) & Mask) == Want;
+}
+
+STATIC VOID
+CamFrame2ld (
+  IN UINT8  Addr
+  )
+{
+  STATIC CONST UINTN  MapB[] = { CF_PMU, 0x4000, CF_CMU_TOP, 0x4000, CF_CMU_CSIS, 0x8000, CF_CSIS0, 0x1000, CF_PHY & ~0xFFFU, 0x1000,
+                                 CF_SYSREG & ~0xFFFU, 0x1000, CF_DMA, 0x5000, 0x17110000, 0x1000, 0x17140000, 0x1000 };
+  EFI_PHYSICAL_ADDRESS  Buf = 0xFFFFFFFF;
+  UINTN                 Total = CF_STRIDE * CF_H + 2 * CF_GUARD, Pages = EFI_SIZE_TO_PAGES (Total), i, k;
+  UINT32                Csi4, Csi8, Csi704, Csi600, Csi690, Sys, Mux, Div, Qch, Irq = 0, Err, Fc0, Fc1, PhySt = 0, CsiIrq = 0;
+  UINT32                Changed = 0, GuardBad = 0, Lo = 0x3FF, Hi = 0;
+  BOOLEAN               Stopped = FALSE, Ended;
+  UINT8                 *P;
+  EFI_STATUS            Status;
+
+  Log (L"--- camera stage 2: one frame from the S5K2LD (Jesvi-iOS's recipe) ---\n");
+  for (i = 0; i < ARRAY_SIZE (MapB); i += 2) {
+    if (!MapIo (MapB[i], MapB[i + 1], L"camera frame")) {
+      Log (L"  map %lx failed\n", MapB[i]);
+      return;
+    }
+  }
+
+  // 1. The CSIS power domain (PMU 0x1D80/0x1D84) and its D-TZPC (exynos9830.dts pd-csis need_smc).
+  if (!(R32 (CF_PMU + 0x1D84) & 1)) {
+    W32 (CF_PMU + 0x1D80, R32 (CF_PMU + 0x1D80) | 1);
+    CfWait (CF_PMU + 0x1D84, 1, 1, 20000);
+    Log (L"  CSIS domain was off: turned on, status %x\n", R32 (CF_PMU + 0x1D84));
+  }
+  if (!(R32 (CF_PMU + 0x1D84) & 1)) {
+    Log (L"  CSIS domain does not power on: stop\n");
+    return;
+  }
+  Log (L"  CSIS D-TZPC SMC answers %lx\n", R8sSmc (0x82000410ULL, 1, 0x17010204ULL, 2));
+  for (i = 0; i < 4; i++) {
+    Log (L"  CMU_CSIS gate %x = %08x\n", 0x20E4 + 4 * i, R32 (CF_CMU_CSIS + 0x20E4 + 4 * i));
+  }
+  Log (L"  SysMMU 17110000 ver %08x ctrl %08x, 17140000 ver %08x ctrl %08x (v7 = 7xxxxxxx, ctrl bit 0 clear = bypass)\n",
+       R32 (0x17110034), R32 (0x17110000), R32 (0x17140034), R32 (0x17140000));
+  if ((R32 (0x17110000) & 3) || (R32 (0x17140000) & 3)) {
+    Log (L"  a camera SysMMU translates: the DMA would not write physical addresses: stop\n");
+    return;
+  }
+  if ((R32 (CF_VC) | R32 (CF_VC + 0x90)) & 1) {
+    Log (L"  WDMA2 already active: stop\n");
+    return;
+  }
+
+  // 2. The frame buffer below 4 GB (the DMA's address registers are 32-bit).
+  Status = gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, Pages, &Buf);
+  if (EFI_ERROR (Status)) {
+    Log (L"  no buffer below 4 GB: %r\n", Status);
+    return;
+  }
+  P = (UINT8 *)(UINTN)Buf;
+  SetMem (P, Total, 0xA5);
+  WriteBackInvalidateDataCacheRange (P, Total);
+  Log (L"  buffer %lx, %d bytes\n", Buf, Total);
+
+  // 3. WDMA2 (Jesvi's one-frame test): CSIS0 -> WDMA2, RAW10 packed (format 7), all 32 slots at the frame.
+  W32 (CF_ROUTE, 0);
+  W32 (CF_DMA + 8, R32 (CF_DMA + 8) | 2);
+  W32 (CF_CMN + 0x14, R32 (CF_CMN + 0x14) & ~1U);
+  W32 (CF_CMN + 0x00, R32 (CF_CMN + 0x00) & ~1U);
+  W32 (CF_CMN + 0x1C, R32 (CF_CMN + 0x1C) & ~3U);
+  W32 (CF_CMN + 0x04, 0x01111110);
+  W32 (CF_VC + 4, (R32 (CF_VC + 4) & ~0x7FU) | 7);
+  W32 (CF_VC + 8, 0);
+  W32 (CF_VC + 12, 0);
+  W32 (CF_VC + 0xA4, CF_W);
+  for (i = 0; i < 32; i++) {
+    W32 (CF_VC + 0x10 + 4 * i, (UINT32)(Buf + CF_GUARD));
+  }
+  W32 (CF_VC + 0xB0, 0xFFFFFFFF);
+  W32 (CF_DMA + 0x24, 0x00804640);
+  W32 (CF_DMA + 0x28, (CF_H << 16) | CF_W);
+  W32 (CF_DMA + 0x20, 0x400FFFFF);
+  W32 (CF_VC + 0, 3);
+  MemoryFence ();
+
+  // 4. The sensor: Global_A3 and the 2016x1512 mode (several seconds over the software I2C).
+  if (!CamApply (Addr, m2ldGlobalA3, ARRAY_SIZE (m2ldGlobalA3) / 2) ||
+      !CamApply (Addr, m2ld2016x1512, ARRAY_SIZE (m2ld2016x1512) / 2)) {
+    Log (L"  the sensor refused its tables\n");
+    goto StopDma;
+  }
+  Log (L"  tables sent (%d + %d writes)\n", ARRAY_SIZE (m2ldGlobalA3) / 2, ARRAY_SIZE (m2ld2016x1512) / 2);
+
+  // 5. The receiver: the CSIS bus clock (TOP 0x104C = 1, 0x1848 = 0: else overflow), CSIS0's Q-channel, CSIS0 reset,
+  //    the C-PHY for 3 trios at settle 7, CSIS0 for VC0 RAW10 2016x1512 with LRTE EPD_EN (bit 31 at +0x600).
+  Mux = R32 (CF_CMU_TOP + 0x104C);
+  Div = R32 (CF_CMU_TOP + 0x1848);
+  W32 (CF_CMU_TOP + 0x104C, (Mux & ~3U) | 1);
+  CfWait (CF_CMU_TOP + 0x104C, BIT16, 0, 1000);
+  W32 (CF_CMU_TOP + 0x1848, Div & ~15U);
+  CfWait (CF_CMU_TOP + 0x1848, BIT16, 0, 1000);
+  Qch = R32 (CF_CMU_CSIS + 0x3060);
+  W32 (CF_CMU_CSIS + 0x3060, (Qch & ~7U) | 1);
+  if (!(R32 (CF_PMU + 0x0730) & 1)) {
+    W32 (CF_PMU + 0x0730, R32 (CF_PMU + 0x0730) | 1);
+  }
+  Csi4 = R32 (CF_CSIS0 + 4); Csi8 = R32 (CF_CSIS0 + 8); Csi704 = R32 (CF_CSIS0 + 0x704);
+  Csi600 = R32 (CF_CSIS0 + 0x600); Csi690 = R32 (CF_CSIS0 + 0x690); Sys = R32 (CF_SYSREG);
+  W32 (CF_CSIS0 + 4, Csi4 | BIT1);
+  CfWait (CF_CSIS0 + 4, BIT1, 0, 100);
+  W32 (CF_SYSREG, Sys & ~1U);
+  for (k = 0; k < 3; k++) {
+    W32 (CF_PHY + 0x100 + 0x100 * k, 0);
+  }
+  gBS->Stall (200);
+  W32 (CF_BIAS + 0x00, 0x10);
+  W32 (CF_BIAS + 0x04, 0x110);
+  W32 (CF_BIAS + 0x08, 0x3223);
+  W32 (CF_BIAS + 0x10, 0x40);
+  for (k = 0; k < 3; k++) {
+    UINTN  b = CF_PHY + 0x100 + 0x100 * k;
+    W32 (b + 0x04, 0x1450); W32 (b + 0x08, 0x9);    W32 (b + 0x0C, 0x82C8); W32 (b + 0x10, 0x1);
+    W32 (b + 0x14, 0x8680); W32 (b + 0x18, 0x4000); W32 (b + 0x1C, 0x200);  W32 (b + 0x20, 0x638);
+    W32 (b + 0x24, 0x40);
+    W32 (b + 0x30, (R32 (b + 0x30) & ~0x1FFU) | 7);
+    W32 (b + 0x34, 0x32);
+    W32 (b + 0x40, R32 (b + 0x40) & ~1U);
+    W32 (b + 0x64, 0x1503); W32 (b + 0x68, 0x33);
+    W32 (b, 1);
+  }
+  gBS->Stall (200);
+  W32 (CF_SYSREG, Sys | 1);
+  W32 (CF_CSIS0 + 4, (Csi4 & ~((7U << 13) | (3U << 10) | (3U << 8) | 3U)) | BIT21 | (3U << 10) | (2U << 8));
+  W32 (CF_CSIS0 + 8, Csi8 | BIT4);
+  W32 (CF_CSIS0 + 0x704, (Csi704 & ~0x1FU) | (0xFU << 1));
+  W32 (CF_CSIS0 + 0x40, (0x2BU << 2) | (2U << 12));
+  W32 (CF_CSIS0 + 0x44, (CF_H << 16) | CF_W);
+  W32 (CF_CSIS0 + 0x600, Csi600 | BIT31);
+  W32 (CF_CSIS0 + 0x690, Csi690 | BIT23);
+  W32 (CF_CSIS0 + 0x0C, 0xF);
+  W32 (CF_CSIS0 + 0x704, R32 (CF_CSIS0 + 0x704) | 1);
+  W32 (CF_CSIS0 + 0x10, 0x00FFF07F);
+  W32 (CF_CSIS0 + 0x18, 0x7F);
+  W32 (CF_CSIS0 + 4, R32 (CF_CSIS0 + 4) | 1);
+  gBS->Stall (2000);
+  Fc0 = R32 (CF_CSIS0 + 0x500);
+
+  // 6. Stream on with Jesvi's test exposure (16384 lines, gain 0x80, frame 22564 lines), then wait for the frame.
+  CamW16 (Addr, 0xFCFC, 0x4000);
+  CamW16 (Addr, 0x0340, 22564);
+  CamW16 (Addr, 0x0202, 16384);
+  CamW16 (Addr, 0x0204, 0x0080);
+  CamW16 (Addr, 0x0BCC, 0x0100);
+  if (!CamW16 (Addr, 0x0100, 0x0100)) {
+    Log (L"  stream on refused\n");
+  }
+  for (i = 0; i < 3000; i++) {
+    Irq |= R32 (CF_CMN + 8);
+    PhySt |= R32 (CF_CSIS0 + 0x700);
+    CsiIrq |= R32 (CF_CSIS0 + 0x14);
+    if (Irq & (BIT8 | BIT12)) {
+      break;
+    }
+    gBS->Stall (1000);
+  }
+  Ended = (Irq & BIT8) != 0;
+  Err = R32 (CF_CMN + 0x18);
+  Fc1 = R32 (CF_CSIS0 + 0x500);
+  CamW16 (Addr, 0x0100, 0x0000);
+  Log (L"  after %d ms: DMA %a (irq %08x, errors %08x); CSIS0 frames %x -> %x, irq %08x, PHY status %08x\n",
+       i, Ended ? "FRAME DONE" : "no frame end", Irq, Err, Fc0, Fc1, CsiIrq, PhySt);
+
+StopDma:
+  W32 (CF_DMA + 0x20, R32 (CF_DMA + 0x20) & ~BIT31);
+  W32 (CF_VC + 0, 0);
+  W32 (CF_CMN + 0x14, R32 (CF_CMN + 0x14) | 1);
+  for (i = 0; i < 100; i++) {
+    if ((R32 (CF_CMN + 8) & BIT16) && !(R32 (CF_VC + 0x90) & 1)) {
+      Stopped = TRUE;
+      break;
+    }
+    gBS->Stall (1000);
+  }
+  Log (L"  DMA %a\n", Stopped ? "stopped" : "did NOT stop (buffer kept)");
+  W32 (CF_CSIS0 + 4, R32 (CF_CSIS0 + 4) & ~1U);
+  W32 (CF_CMU_CSIS + 0x3060, Qch);
+  W32 (CF_CMU_TOP + 0x1848, Div);
+  W32 (CF_CMU_TOP + 0x104C, Mux);
+
+  // 7. What arrived, and the frame to \r8s-cam0.raw (Pull-Logs.ps1 fetches it).
+  InvalidateDataCacheRange (P, Total);
+  for (i = 0; i < CF_GUARD; i++) {
+    GuardBad += (P[i] != 0xA5) + (P[CF_GUARD + CF_STRIDE * CF_H + i] != 0xA5);
+  }
+  for (i = 0; i < CF_STRIDE * CF_H; i++) {
+    UINT8  v = P[CF_GUARD + i];
+    Changed += (v != 0xA5);
+  }
+  for (k = 0; k < CF_H; k += 16) {          // the sampled pixel range (the first of each 5-byte group, top 8 bits)
+    for (i = 0; i < CF_STRIDE - 5; i += 5 * 16) {
+      UINT8  v = P[CF_GUARD + k * CF_STRIDE + i];
+      Lo = MIN (Lo, v); Hi = MAX (Hi, v);
+    }
+  }
+  Log (L"  frame: %d of %d bytes written, guard bytes touched %d, sampled pixels %d..%d (of 255)\n",
+       Changed, CF_STRIDE * CF_H, GuardBad, Lo, Hi);
+  if ((Changed > 0) && (mRoot != NULL)) {
+    EFI_FILE_PROTOCOL  *F;
+    UINTN              Len = CF_STRIDE * CF_H;
+    if (!EFI_ERROR (mRoot->Open (mRoot, &F, L"\\r8s-cam0.raw", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0))) {
+      F->SetPosition (F, 0);
+      Status = F->Write (F, &Len, P + CF_GUARD);
+      F->Close (F);
+      Log (L"  saved \\r8s-cam0.raw (%d bytes, 2016x1512 RAW10 packed, stride 2528): %r\n", Len, Status);
+    }
+  }
+  if (Stopped) {
+    gBS->FreePages (Buf, Pages);
+  }
+}
+
+
 STATIC
 VOID
 CamTestOne (
@@ -2276,6 +2582,9 @@ CamTestOne (
     CamRead16 (C->Addr, 0x0716, &Hynix);
     Log (L"  %s: %a  [0x0000] %04x  [0x0002] %04x  [0x0016] %04x  [0x0716] %04x  (model register 0x%04x)\n",
          C->Name, Ok ? "ANSWERS" : "no answer", Id, Rev, Sony, Hynix, C->IdReg);
+    if (Ok && (Id == 0x20CD) && (C->Addr == 0x10) && CAM_OPT ("camframe")) {
+      CamFrame2ld (C->Addr);
+    }
     if (CAM_OPT ("camscan")) {
       for (i = 0x08; i < 0x78; i++) {
         I2cStart ();
