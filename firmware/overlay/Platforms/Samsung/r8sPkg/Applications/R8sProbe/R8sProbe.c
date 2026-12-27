@@ -2235,21 +2235,14 @@ CamMclk (
 // Frame: 2016x1512 RAW10 packed (four pixels in five bytes), lines 2528 bytes apart; the rest of the buffer 0xA5.
 //
 #include "R8sCam2ld.h"
+#include "R8sCamImx616.h"
 
 #define CF_PMU       0x15860000
 #define CF_CMU_TOP   0x1A330000
 #define CF_CMU_CSIS  0x17000000
-#define CF_CSIS0     0x17030000
-#define CF_PHY       0x170D1300
 #define CF_BIAS      0x170D1000
 #define CF_SYSREG    0x17020500
 #define CF_DMA       0x170C0000
-#define CF_VC        (CF_DMA + 0x3000)
-#define CF_CMN       (CF_DMA + 0x3400)
-#define CF_ROUTE     0x1702041C
-#define CF_W         2016
-#define CF_H         1512
-#define CF_STRIDE    2528
 #define CF_GUARD     16384
 
 STATIC BOOLEAN
@@ -2355,34 +2348,295 @@ CamMipiRails (
   return Ok;
 }
 
+//
+// Camera stage 2 ("camframe"): a clean, exposed RAW10 frame from the main S5K2LD (\r8s-cam0.raw) and the front IMX616
+// (\r8s-cam1.raw). Up to CF_TRIES captures each: the receiver is set up again every time (rotating the PHY settle),
+// a capture where one lane/trio delivered nothing (2 of every 6 bytes 0 on the rear, run 3) is thrown away, and the
+// exposure is corrected from the previous capture's brightness (a simple auto-exposure).
+// Rear: Jesvi-iOS's S20 recipe (CSIS0, C-PHY 3 trios, WDMA2, mux 0x1702041C = 0), which the r8s DT matches.
+// Front: the r8s DT's is_sensor1 (CSIS1, D-PHY 4 lanes, WDMA1 0x170C2000, mux 0x17020418 = 1) with Jesvi-iOS's
+// front receiver recipe (cam_s20_dphy_3j1_config, CSIS1 PHY 0x170D2B00, ISPPRE sysreg bit 3), and Samsung's IMX616
+// mode H (3264x2448 30 fps, 2054 Mbps; skew delay 2 for 2000-3000 Mbps per __set_phy_cfg_0503_0000_dcphy()).
+//
+#define CF_TRIES     5
+
+typedef struct {
+  CONST CHAR16  *Name, *File;
+  UINTN         Csis, Phy, Vc, Route;     // Vc: the WDMA's VC0 registers (its common block is Vc + 0x400)
+  UINT32        RouteVal, Qch, SysBit;
+  BOOLEAN       Cphy;
+  UINT32        Lanes, Cmn, W, H, Stride;
+  UINT8         Settle[CF_TRIES];
+  UINT32        Skew;
+  UINT32        LinesMax, Lines0, Gain0, GainMax;    // gain in 1/16 (16 = 1x)
+} CAM_FRAME;
+
+STATIC CONST CAM_FRAME  mCfRear = {
+  L"S5K2LD (main)", L"\\r8s-cam0.raw", 0x17030000, 0x170D1300, 0x170C3000, 0x1702041C, 0, 0x3060, BIT0,
+  TRUE, 3, BIT21 | (3U << 10) | (2U << 8), 2016, 1512, 2528, { 7, 7, 8, 6, 7 }, 0,
+  22400, 16384, 64, 256
+};
+STATIC CONST CAM_FRAME  mCfFront = {
+  L"IMX616 (front)", L"\\r8s-cam1.raw", 0x17040000, 0x170D2B00, 0x170C2000, 0x17020418, 1, 0x3064, BIT3,
+  FALSE, 4, (2U << 13) | (2U << 10) | (3U << 8), 3264, 2448, 4096, { 10, 10, 9, 11, 10 }, 2,
+  2490, 2400, 64, 256
+};
+
+STATIC BOOLEAN
+CamW8 (UINT8 Addr, UINT16 Reg, UINT8 Val)
+{
+  BOOLEAN  Ok;
+  I2cStart ();
+  Ok = I2cByte ((UINT8)(Addr << 1)) && I2cByte ((UINT8)(Reg >> 8)) && I2cByte ((UINT8)Reg) && I2cByte (Val);
+  I2cStop ();
+  return Ok;
+}
+
+STATIC BOOLEAN
+CamApply8 (UINT8 Addr, CONST UINT16 *T, UINTN Pairs)
+{
+  UINTN  i;
+  for (i = 0; i < Pairs; i++) {
+    if (!CamW8 (Addr, T[2 * i], (UINT8)T[2 * i + 1])) {
+      Log (L"  table: write %04x=%02x refused at pair %d\n", T[2 * i], T[2 * i + 1], i);
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+// The sensors: tables, exposure (lines, gain/16) and stream on/off.
+STATIC BOOLEAN
+CfSensorInit (CONST CAM_FRAME *F, UINT8 Addr)
+{
+  if (F->Cphy) {
+    return CamApply (Addr, m2ldGlobalA3, ARRAY_SIZE (m2ldGlobalA3) / 2) &&
+           CamApply (Addr, m2ld2016x1512, ARRAY_SIZE (m2ld2016x1512) / 2);
+  }
+  return CamApply8 (Addr, mImx616Global, ARRAY_SIZE (mImx616Global) / 2) &&
+         CamApply8 (Addr, mImx616Bin3264, ARRAY_SIZE (mImx616Bin3264) / 2);
+}
+
 STATIC VOID
-CamFrame2ld (
-  IN UINT8  Addr
+CfExposure (CONST CAM_FRAME *F, UINT8 Addr, UINT32 Lines, UINT32 Gain)
+{
+  if (F->Cphy) {                    // S5K2LD: 0x0204 0x20 = 1x; frame length 22564 lines
+    CamW16 (Addr, 0xFCFC, 0x4000);
+    CamW16 (Addr, 0x0340, 22564);
+    CamW16 (Addr, 0x0202, (UINT16)Lines);
+    CamW16 (Addr, 0x0204, (UINT16)(Gain * 2));
+  } else {                          // IMX616: gain = 1024 / (1024 - code); frame length 2518 lines
+    UINT32  Code = 1024 - (1024 * 16) / Gain;
+    CamW8 (Addr, 0x0104, 1);
+    CamW8 (Addr, 0x0202, (UINT8)(Lines >> 8)); CamW8 (Addr, 0x0203, (UINT8)Lines);
+    CamW8 (Addr, 0x0204, (UINT8)(Code >> 8));  CamW8 (Addr, 0x0205, (UINT8)Code);
+    CamW8 (Addr, 0x0104, 0);
+  }
+}
+
+STATIC BOOLEAN
+CfStream (CONST CAM_FRAME *F, UINT8 Addr, BOOLEAN On)
+{
+  if (F->Cphy) {
+    if (On) {
+      CamW16 (Addr, 0x0BCC, 0x0100);
+    }
+    return CamW16 (Addr, 0x0100, On ? 0x0100 : 0x0000);
+  }
+  return CamW8 (Addr, 0x0100, On ? 1 : 0);
+}
+
+// The receiver: CSIS reset, the PHY (held in its ISPPRE reset while set up), then the CSIS for VC0 RAW10 W x H.
+STATIC VOID
+CfRxSetup (CONST CAM_FRAME *F, UINT32 Csi4, UINT32 Csi8, UINT32 Csi704, UINT32 Csi600, UINT32 Csi690, UINT32 Sys, UINT8 Settle)
+{
+  UINTN  k, b, P = F->Phy, C = F->Csis;
+
+  W32 (C + 4, R32 (C + 4) & ~1U);
+  W32 (C + 4, R32 (C + 4) | BIT1);
+  CfWait (C + 4, BIT1, 0, 100);
+  W32 (CF_SYSREG, Sys & ~F->SysBit);
+  if (!F->Cphy) {
+    W32 (P, 0);
+  }
+  for (k = 0; k < F->Lanes; k++) {
+    W32 (P + 0x100 + 0x100 * k, 0);
+  }
+  gBS->Stall (200);
+  W32 (CF_BIAS + 0x00, 0x10);
+  W32 (CF_BIAS + 0x04, 0x110);
+  W32 (CF_BIAS + 0x08, 0x3223);
+  if (F->Cphy) {
+    W32 (CF_BIAS + 0x10, 0x40);
+    for (k = 0; k < F->Lanes; k++) {
+      b = P + 0x100 + 0x100 * k;
+      W32 (b + 0x04, 0x1450); W32 (b + 0x08, 0x9);    W32 (b + 0x0C, 0x82C8); W32 (b + 0x10, 0x1);
+      W32 (b + 0x14, 0x8680); W32 (b + 0x18, 0x4000); W32 (b + 0x1C, 0x200);  W32 (b + 0x20, 0x638);
+      W32 (b + 0x24, 0x40);
+      W32 (b + 0x30, (R32 (b + 0x30) & ~0x1FFU) | Settle);
+      W32 (b + 0x34, 0x32);
+      W32 (b + 0x40, R32 (b + 0x40) & ~1U);
+      W32 (b + 0x64, 0x1503); W32 (b + 0x68, 0x33);
+      W32 (b, 1);
+    }
+  } else {
+    // D-PHY clock lane, then the data lanes (Samsung's skew update lands on the previous lane, as Jesvi keeps it).
+    W32 (P + 0x04, 0x1450); W32 (P + 0x08, 0x8); W32 (P + 0x10, 0x2); W32 (P + 0x14, 0x8680);
+    W32 (P + 0x18, 0x4000); W32 (P + 0x30, 0x301);
+    W32 (P, 1);
+    for (k = 0; k < F->Lanes; k++) {
+      b = P + 0x100 + 0x100 * k;
+      W32 (b + 0x04, 0x1450);
+      W32 (b + 0x10, 0x2);
+      W32 (P + 0x100 * k + 0x10, (R32 (P + 0x100 * k + 0x10) & ~(3U << 8)) | (F->Skew << 8));
+      W32 (b + 0x14, 0x8680);
+      W32 (b + 0x18, 0x4000);
+      W32 (b + 0x30, (R32 (b + 0x30) & ~0x1FFU) | Settle);     // settle, settle_clk_sel 0 (>= 1500 Mbps)
+      W32 (b + 0x34, 3);
+      W32 (b + 0x40, R32 (b + 0x40) | 1);                      // skew calibration on (>= 1500 Mbps)
+      W32 (b + 0x50, 0x81A);
+      W32 (b, 1);
+    }
+  }
+  gBS->Stall (200);
+  W32 (CF_SYSREG, Sys | F->SysBit);
+  W32 (C + 4, (Csi4 & ~((7U << 13) | (3U << 10) | (3U << 8) | BIT21 | 3U)) | F->Cmn);
+  W32 (C + 8, Csi8 | BIT4);
+  W32 (C + 0x704, (Csi704 & ~0x1FU) | (0xFU << 1));
+  W32 (C + 0x40, (0x2BU << 2) | (2U << 12));
+  W32 (C + 0x44, (F->H << 16) | F->W);
+  W32 (C + 0x600, F->Cphy ? (Csi600 | BIT31) : (Csi600 & ~BIT31));      // LRTE EPD_EN: the 2LD's DT lrte 1 only
+  W32 (C + 0x690, Csi690 | BIT23);
+  W32 (C + 0x0C, 0xF);
+  W32 (C + 0x704, R32 (C + 0x704) | 1);
+  W32 (C + 0x10, 0x00FFF07F);
+  W32 (C + 0x18, 0x7F);
+  W32 (C + 4, R32 (C + 4) | 1);
+  gBS->Stall (2000);
+}
+
+// The WDMA (Jesvi's one-frame test): CSIS -> WDMA, RAW10 packed (format 7), all 32 slots at the frame.
+STATIC VOID
+CfDmaArm (CONST CAM_FRAME *F, UINT32 Frame)
+{
+  UINTN  i, V = F->Vc, M = F->Vc + 0x400;
+
+  W32 (F->Route, F->RouteVal);
+  W32 (CF_DMA + 8, R32 (CF_DMA + 8) | 2);
+  W32 (M + 0x14, R32 (M + 0x14) & ~1U);
+  W32 (M + 0x08, R32 (M + 0x08));                   // old sources (write 1 to clear)
+  W32 (M + 0x00, R32 (M + 0x00) & ~1U);
+  W32 (M + 0x1C, R32 (M + 0x1C) & ~3U);
+  W32 (M + 0x04, 0x01111110);
+  W32 (V + 4, (R32 (V + 4) & ~0x7FU) | 7);
+  W32 (V + 8, 0);
+  W32 (V + 12, 0);
+  W32 (V + 0xA4, F->W);
+  for (i = 0; i < 32; i++) {
+    W32 (V + 0x10 + 4 * i, Frame);
+  }
+  W32 (V + 0xB0, 0xFFFFFFFF);
+  W32 (CF_DMA + 0x24, 0x00804640);
+  W32 (CF_DMA + 0x28, (F->H << 16) | F->W);
+  W32 (CF_DMA + 0x20, 0x400FFFFF);
+  W32 (V + 0, 3);
+  MemoryFence ();
+}
+
+STATIC BOOLEAN
+CfDmaStop (CONST CAM_FRAME *F)
+{
+  UINTN  i, V = F->Vc, M = F->Vc + 0x400;
+
+  W32 (CF_DMA + 0x20, R32 (CF_DMA + 0x20) & ~BIT31);
+  W32 (V + 0, 0);
+  W32 (M + 0x14, R32 (M + 0x14) | 1);
+  for (i = 0; i < 100; i++) {
+    if ((R32 (M + 8) & BIT16) && !(R32 (V + 0x90) & 1)) {
+      W32 (M + 0x14, R32 (M + 0x14) & ~1U);
+      return TRUE;
+    }
+    gBS->Stall (1000);
+  }
+  return FALSE;
+}
+
+// What a capture holds: bytes written, the share of 0 bytes per lane/trio (MSB bytes only), mean and 99th
+// percentile above black (64), on a 10-bit scale.
+STATIC VOID
+CfLook (CONST CAM_FRAME *F, UINT8 *P, UINT32 *Changed, UINT32 *WorstLane, UINT32 *Mean, UINT32 *P99)
+{
+  UINT32  Zero[4] = { 0 }, Tot[4] = { 0 }, Hist[256] = { 0 }, y, x, l, n = 0, c = 0;
+  UINT64  Sum = 0;
+  UINT32  RowBytes = F->W * 5 / 4;
+
+  InvalidateDataCacheRange (P, F->Stride * F->H);
+  for (x = 0; x < F->Stride * F->H; x += 7) {
+    c += (P[x] != 0xA5);
+  }
+  *Changed = c * 7;
+  for (y = 8; y < F->H; y += 8) {
+    UINT8  *R = P + y * F->Stride;
+    for (x = 0; x < RowBytes; x++) {
+      if ((x % 5) == 4) {
+        continue;                                    // the low bits of four pixels
+      }
+      l = F->Cphy ? (x / 2) % 3 : x % 4;
+      Tot[l]++;
+      Zero[l] += (R[x] == 0);
+      Hist[R[x]]++;
+      Sum += R[x];
+      n++;
+    }
+  }
+  *WorstLane = 0;
+  for (l = 0; l < F->Lanes; l++) {
+    if (Tot[l] != 0) {
+      *WorstLane = MAX (*WorstLane, Zero[l] * 100 / Tot[l]);
+    }
+  }
+  *Mean = (n != 0) ? (UINT32)((Sum * 4) / n) : 0;
+  *Mean = (*Mean > 64) ? (*Mean - 64) : 0;
+  for (x = 0, c = 0; x < 256; x++) {
+    c += Hist[x];
+    if (c >= n - n / 100) {
+      break;
+    }
+  }
+  *P99 = (x * 4 > 64) ? (x * 4 - 64) : 0;
+}
+
+STATIC
+VOID
+CamFrame (
+  IN CONST CAM_FRAME  *F,
+  IN UINT8            Addr
   )
 {
-  STATIC CONST UINTN  MapB[] = { CF_PMU, 0x4000, CF_CMU_TOP, 0x4000, CF_CMU_CSIS, 0x8000, CF_CSIS0, 0x1000, CF_PHY & ~0xFFFU, 0x1000,
-                                 CF_SYSREG & ~0xFFFU, 0x1000, CF_DMA, 0x5000, 0x17110000, 0x1000, 0x17140000, 0x1000 };
+  STATIC CONST UINTN  MapB[] = { CF_PMU, 0x4000, CF_CMU_TOP, 0x4000, CF_CMU_CSIS, 0x8000, 0x17030000, 0x1000, 0x17040000, 0x1000,
+                                 0x170D1000, 0x1000, 0x170D2000, 0x1000, CF_SYSREG & ~0xFFFU, 0x1000, CF_DMA, 0x5000,
+                                 0x17110000, 0x1000, 0x17140000, 0x1000 };
   EFI_PHYSICAL_ADDRESS  Buf = 0xFFFFFFFF;
-  UINTN                 Total = CF_STRIDE * CF_H + 2 * CF_GUARD, Pages = EFI_SIZE_TO_PAGES (Total), i, k;
-  UINT32                Csi4, Csi8, Csi704, Csi600, Csi690, Sys, Mux, Div, Qch, Irq = 0, Err, Fc0, Fc1, PhySt = 0, CsiIrq = 0;
-  UINT32                Changed = 0, GuardBad = 0, Lo = 0x3FF, Hi = 0;
-  BOOLEAN               Stopped = FALSE, Ended;
-  UINT8                 *P;
+  UINTN                 Size = F->Stride * F->H, Total = Size + 2 * CF_GUARD, Pages = EFI_SIZE_TO_PAGES (Total), i, t;
+  UINT32                Csi4, Csi8, Csi704, Csi600, Csi690, Sys, Mux, Div, Qch, Irq, CsiIrq, Fc0, Fc1;
+  UINT32                Lines = F->Lines0, Gain = F->Gain0, Changed, Worst, Mean, P99, GuardBad, Scale;
+  UINT8                 *P, *Keep = NULL;
+  BOOLEAN               Stopped = TRUE, Good = FALSE, Clean;
   EFI_STATUS            Status;
+  UINT8                 Kept = 0;              // 0 nothing, 1 a damaged capture, 2 a clean one
+  STATIC CONST CHAR16   *KeptName[] = { L"none", L"damaged: no clean capture", L"clean", L"clean, exposure not settled" };
 
-  Log (L"--- camera stage 2: one frame from the S5K2LD (Jesvi-iOS's recipe) ---\n");
+  Log (L"--- camera stage 2: %s, up to %d captures ---\n", F->Name, CF_TRIES);
   for (i = 0; i < ARRAY_SIZE (MapB); i += 2) {
     if (!MapIo (MapB[i], MapB[i + 1], L"camera frame")) {
       Log (L"  map %lx failed\n", MapB[i]);
       return;
     }
   }
-
-  // what StopDma puts back, saved before anything can jump there
   Mux = R32 (CF_CMU_TOP + 0x104C);
   Div = R32 (CF_CMU_TOP + 0x1848);
 
-  // 1. The CSIS power domain (PMU 0x1D80/0x1D84) and its D-TZPC (exynos9830.dts pd-csis need_smc).
+  // The CSIS power domain (PMU 0x1D80/0x1D84) and its D-TZPC (exynos9830.dts pd-csis need_smc).
   if (!(R32 (CF_PMU + 0x1D84) & 1)) {
     W32 (CF_PMU + 0x1D80, R32 (CF_PMU + 0x1D80) | 1);
     CfWait (CF_PMU + 0x1D84, 1, 1, 20000);
@@ -2392,198 +2646,145 @@ CamFrame2ld (
     Log (L"  CSIS domain does not power on: stop\n");
     return;
   }
-  Qch = R32 (CF_CMU_CSIS + 0x3060);
+  Qch = R32 (CF_CMU_CSIS + F->Qch);
   Log (L"  CSIS D-TZPC SMC answers %lx\n", R8sSmc (0x82000410ULL, 1, 0x17010204ULL, 2));
-  for (i = 0; i < 4; i++) {
-    Log (L"  CMU_CSIS gate %x = %08x\n", 0x20E4 + 4 * i, R32 (CF_CMU_CSIS + 0x20E4 + 4 * i));
-  }
-  Log (L"  SysMMU 17110000 ver %08x ctrl %08x, 17140000 ver %08x ctrl %08x (v7 = 7xxxxxxx, ctrl bit 0 clear = bypass)\n",
-       R32 (0x17110034), R32 (0x17110000), R32 (0x17140034), R32 (0x17140000));
   if ((R32 (0x17110000) & 3) || (R32 (0x17140000) & 3)) {
     Log (L"  a camera SysMMU translates: the DMA would not write physical addresses: stop\n");
     return;
   }
-  if ((R32 (CF_VC) | R32 (CF_VC + 0x90)) & 1) {
-    Log (L"  WDMA2 already active: stop\n");
+  if ((R32 (F->Vc) | R32 (F->Vc + 0x90)) & 1) {
+    Log (L"  the WDMA is already active: stop\n");
+    return;
+  }
+  // The MIPI receiver PHYs' own rails (r8s DT mipi_phy_csis*: LDO5S 0.85 V, LDO6S 1.8 V); unpowered, the first
+  // PHY access is a synchronous external abort (run 2). Jesvi-iOS found them on at 0xCC / 0xEC.
+  if (!CamMipiRails ()) {
+    Log (L"  MIPI PHY rails not on: stop before touching the PHY\n");
     return;
   }
 
-  // 2. The frame buffer below 4 GB (the DMA's address registers are 32-bit).
   Status = gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, Pages, &Buf);
   if (EFI_ERROR (Status)) {
     Log (L"  no buffer below 4 GB: %r\n", Status);
     return;
   }
-  P = (UINT8 *)(UINTN)Buf;
-  SetMem (P, Total, 0xA5);
-  WriteBackInvalidateDataCacheRange (P, Total);
-  Log (L"  buffer %lx, %d bytes\n", Buf, Total);
+  P = (UINT8 *)(UINTN)Buf + CF_GUARD;
+  Keep = AllocatePool (Size);
 
-  // 3. WDMA2 (Jesvi's one-frame test): CSIS0 -> WDMA2, RAW10 packed (format 7), all 32 slots at the frame.
-  W32 (CF_ROUTE, 0);
-  W32 (CF_DMA + 8, R32 (CF_DMA + 8) | 2);
-  W32 (CF_CMN + 0x14, R32 (CF_CMN + 0x14) & ~1U);
-  W32 (CF_CMN + 0x00, R32 (CF_CMN + 0x00) & ~1U);
-  W32 (CF_CMN + 0x1C, R32 (CF_CMN + 0x1C) & ~3U);
-  W32 (CF_CMN + 0x04, 0x01111110);
-  W32 (CF_VC + 4, (R32 (CF_VC + 4) & ~0x7FU) | 7);
-  W32 (CF_VC + 8, 0);
-  W32 (CF_VC + 12, 0);
-  W32 (CF_VC + 0xA4, CF_W);
-  for (i = 0; i < 32; i++) {
-    W32 (CF_VC + 0x10 + 4 * i, (UINT32)(Buf + CF_GUARD));
-  }
-  W32 (CF_VC + 0xB0, 0xFFFFFFFF);
-  W32 (CF_DMA + 0x24, 0x00804640);
-  W32 (CF_DMA + 0x28, (CF_H << 16) | CF_W);
-  W32 (CF_DMA + 0x20, 0x400FFFFF);
-  W32 (CF_VC + 0, 3);
-  MemoryFence ();
-
-  // 4. The sensor: Global_A3 and the 2016x1512 mode (several seconds over the software I2C).
-  if (!CamApply (Addr, m2ldGlobalA3, ARRAY_SIZE (m2ldGlobalA3) / 2) ||
-      !CamApply (Addr, m2ld2016x1512, ARRAY_SIZE (m2ld2016x1512) / 2)) {
+  if (!CfSensorInit (F, Addr)) {
     Log (L"  the sensor refused its tables\n");
-    goto StopDma;
+    goto Done;
   }
-  Log (L"  tables sent (%d + %d writes)\n", ARRAY_SIZE (m2ldGlobalA3) / 2, ARRAY_SIZE (m2ld2016x1512) / 2);
+  Log (L"  sensor tables sent\n");
 
-  // 5. The receiver: the CSIS bus clock (TOP 0x104C = 1, 0x1848 = 0: else overflow), CSIS0's Q-channel, CSIS0 reset,
-  //    the C-PHY for 3 trios at settle 7, CSIS0 for VC0 RAW10 2016x1512 with LRTE EPD_EN (bit 31 at +0x600).
-  // The MIPI receiver PHYs' own rails (exynos990-r8s_camera.dtsi mipi_phy_csis*: ldo0 VDD_MIPI_CSI_0P85_AP = S2MPS22
-  // LDO5S, ldo1 VDD_MIPI_CSI_1P8_AP = LDO6S). Unpowered, the first PHY read is a synchronous external abort (run 2).
-  // Jesvi-iOS's read-only check found them already on at 0xCC and 0xEC (enable 7:6 = 11; 0.85 V and 1.8 V).
-  if (!CamMipiRails ()) {
-    Log (L"  MIPI PHY rails not on: stop before touching the PHY\n");
-    goto StopDma;
-  }
-  Log (L"  rx 1: CSIS bus clock (TOP 104C %08x 1848 %08x)\n", R32 (CF_CMU_TOP + 0x104C), R32 (CF_CMU_TOP + 0x1848));
-  Mux = R32 (CF_CMU_TOP + 0x104C);
-  Div = R32 (CF_CMU_TOP + 0x1848);
+  // The CSIS bus clock as Samsung's capture has it (TOP 0x104C = 1, 0x1848 = 0: else overflow), the CSIS's
+  // Q-channel and the MIPI PHY isolation (PMU 0x730 bit 0).
   W32 (CF_CMU_TOP + 0x104C, (Mux & ~3U) | 1);
   CfWait (CF_CMU_TOP + 0x104C, BIT16, 0, 1000);
   W32 (CF_CMU_TOP + 0x1848, Div & ~15U);
   CfWait (CF_CMU_TOP + 0x1848, BIT16, 0, 1000);
-  Log (L"  rx 2: CSIS0 Q-channel (CMU_CSIS 3060 %08x), PMU 730 %08x\n", R32 (CF_CMU_CSIS + 0x3060), R32 (CF_PMU + 0x730));
-  Qch = R32 (CF_CMU_CSIS + 0x3060);
-  W32 (CF_CMU_CSIS + 0x3060, (Qch & ~7U) | 1);
+  W32 (CF_CMU_CSIS + F->Qch, (Qch & ~7U) | 1);
   if (!(R32 (CF_PMU + 0x0730) & 1)) {
     W32 (CF_PMU + 0x0730, R32 (CF_PMU + 0x0730) | 1);
   }
-  Log (L"  rx 3: CSIS0 registers\n");
-  Csi4 = R32 (CF_CSIS0 + 4); Csi8 = R32 (CF_CSIS0 + 8); Csi704 = R32 (CF_CSIS0 + 0x704);
-  Csi600 = R32 (CF_CSIS0 + 0x600); Csi690 = R32 (CF_CSIS0 + 0x690); Sys = R32 (CF_SYSREG);
-  Log (L"  rx 4: CSIS0 %08x %08x %08x, sysreg %08x: reset\n", Csi4, Csi8, Csi704, Sys);
-  W32 (CF_CSIS0 + 4, Csi4 | BIT1);
-  CfWait (CF_CSIS0 + 4, BIT1, 0, 100);
-  Log (L"  rx 5: C-PHY (PHY 1400 %08x, bias 1000 %08x)\n", R32 (CF_PHY + 0x100), R32 (CF_BIAS));
-  W32 (CF_SYSREG, Sys & ~1U);
-  for (k = 0; k < 3; k++) {
-    W32 (CF_PHY + 0x100 + 0x100 * k, 0);
-  }
-  gBS->Stall (200);
-  W32 (CF_BIAS + 0x00, 0x10);
-  W32 (CF_BIAS + 0x04, 0x110);
-  W32 (CF_BIAS + 0x08, 0x3223);
-  W32 (CF_BIAS + 0x10, 0x40);
-  for (k = 0; k < 3; k++) {
-    UINTN  b = CF_PHY + 0x100 + 0x100 * k;
-    W32 (b + 0x04, 0x1450); W32 (b + 0x08, 0x9);    W32 (b + 0x0C, 0x82C8); W32 (b + 0x10, 0x1);
-    W32 (b + 0x14, 0x8680); W32 (b + 0x18, 0x4000); W32 (b + 0x1C, 0x200);  W32 (b + 0x20, 0x638);
-    W32 (b + 0x24, 0x40);
-    W32 (b + 0x30, (R32 (b + 0x30) & ~0x1FFU) | 7);
-    W32 (b + 0x34, 0x32);
-    W32 (b + 0x40, R32 (b + 0x40) & ~1U);
-    W32 (b + 0x64, 0x1503); W32 (b + 0x68, 0x33);
-    W32 (b, 1);
-  }
-  gBS->Stall (200);
-  W32 (CF_SYSREG, Sys | 1);
-  Log (L"  rx 6: CSIS0 for VC0 RAW10\n");
-  W32 (CF_CSIS0 + 4, (Csi4 & ~((7U << 13) | (3U << 10) | (3U << 8) | 3U)) | BIT21 | (3U << 10) | (2U << 8));
-  W32 (CF_CSIS0 + 8, Csi8 | BIT4);
-  W32 (CF_CSIS0 + 0x704, (Csi704 & ~0x1FU) | (0xFU << 1));
-  W32 (CF_CSIS0 + 0x40, (0x2BU << 2) | (2U << 12));
-  W32 (CF_CSIS0 + 0x44, (CF_H << 16) | CF_W);
-  W32 (CF_CSIS0 + 0x600, Csi600 | BIT31);
-  W32 (CF_CSIS0 + 0x690, Csi690 | BIT23);
-  W32 (CF_CSIS0 + 0x0C, 0xF);
-  W32 (CF_CSIS0 + 0x704, R32 (CF_CSIS0 + 0x704) | 1);
-  W32 (CF_CSIS0 + 0x10, 0x00FFF07F);
-  W32 (CF_CSIS0 + 0x18, 0x7F);
-  W32 (CF_CSIS0 + 4, R32 (CF_CSIS0 + 4) | 1);
-  gBS->Stall (2000);
-  Fc0 = R32 (CF_CSIS0 + 0x500);
-  Log (L"  rx 7: receiver on (CSIS0 4 %08x, frames %x): stream on\n", R32 (CF_CSIS0 + 4), Fc0);
+  Csi4 = R32 (F->Csis + 4); Csi8 = R32 (F->Csis + 8); Csi704 = R32 (F->Csis + 0x704);
+  Csi600 = R32 (F->Csis + 0x600); Csi690 = R32 (F->Csis + 0x690); Sys = R32 (CF_SYSREG);
+  Log (L"  receiver: CSIS %08x %08x %08x, sysreg %08x, PHY %08x\n", Csi4, Csi8, Csi704, Sys, R32 (F->Phy + 0x100));
 
-  // 6. Stream on with Jesvi's test exposure (16384 lines, gain 0x80, frame 22564 lines), then wait for the frame.
-  CamW16 (Addr, 0xFCFC, 0x4000);
-  CamW16 (Addr, 0x0340, 22564);
-  CamW16 (Addr, 0x0202, 16384);
-  CamW16 (Addr, 0x0204, 0x0080);
-  CamW16 (Addr, 0x0BCC, 0x0100);
-  if (!CamW16 (Addr, 0x0100, 0x0100)) {
-    Log (L"  stream on refused\n");
-  }
-  for (i = 0; i < 3000; i++) {
-    Irq |= R32 (CF_CMN + 8);
-    PhySt |= R32 (CF_CSIS0 + 0x700);
-    CsiIrq |= R32 (CF_CSIS0 + 0x14);
-    if (Irq & (BIT8 | BIT12)) {
+  for (t = 0; t < CF_TRIES; t++) {
+    SetMem (P - CF_GUARD, Total, 0xA5);
+    WriteBackInvalidateDataCacheRange (P - CF_GUARD, Total);
+    CfExposure (F, Addr, Lines, Gain);
+    CfRxSetup (F, Csi4, Csi8, Csi704, Csi600, Csi690, Sys, F->Settle[t]);
+    CfDmaArm (F, (UINT32)(UINTN)P);
+    Fc0 = R32 (F->Csis + 0x500);
+    W32 (F->Csis + 0x14, R32 (F->Csis + 0x14));      // old sources (write 1 to clear)
+    Irq = 0; CsiIrq = 0;
+    if (!CfStream (F, Addr, TRUE)) {
+      Log (L"  try %d: stream on refused\n", t + 1);
+    }
+    for (i = 0; i < 1500; i++) {
+      Irq |= R32 (F->Vc + 0x400 + 8);
+      CsiIrq |= R32 (F->Csis + 0x14);
+      if (Irq & (BIT8 | BIT12)) {
+        break;
+      }
+      gBS->Stall (1000);
+    }
+    CfStream (F, Addr, FALSE);
+    Fc1 = R32 (F->Csis + 0x500);
+    Stopped = CfDmaStop (F);
+    if (!Stopped) {
+      Log (L"  try %d: the DMA did NOT stop: buffer kept, no more tries\n", t + 1);
       break;
     }
-    gBS->Stall (1000);
-  }
-  Ended = (Irq & BIT8) != 0;
-  Err = R32 (CF_CMN + 0x18);
-  Fc1 = R32 (CF_CSIS0 + 0x500);
-  CamW16 (Addr, 0x0100, 0x0000);
-  Log (L"  after %d ms: DMA %a (irq %08x, errors %08x); CSIS0 frames %x -> %x, irq %08x, PHY status %08x\n",
-       i, Ended ? "FRAME DONE" : "no frame end", Irq, Err, Fc0, Fc1, CsiIrq, PhySt);
-
-StopDma:
-  W32 (CF_DMA + 0x20, R32 (CF_DMA + 0x20) & ~BIT31);
-  W32 (CF_VC + 0, 0);
-  W32 (CF_CMN + 0x14, R32 (CF_CMN + 0x14) | 1);
-  for (i = 0; i < 100; i++) {
-    if ((R32 (CF_CMN + 8) & BIT16) && !(R32 (CF_VC + 0x90) & 1)) {
-      Stopped = TRUE;
-      break;
+    CfLook (F, P, &Changed, &Worst, &Mean, &P99);
+    for (i = 0, GuardBad = 0; i < CF_GUARD; i++) {
+      GuardBad += ((P - CF_GUARD)[i] != 0xA5) + (P[Size + i] != 0xA5);
     }
-    gBS->Stall (1000);
+    Clean = (Irq & BIT8) && (Changed > Size / 2) && (Worst < 40) && (GuardBad == 0);
+    Log (L"  try %d: settle %d, exposure %d lines x%d.%02d: %a after %d ms (DMA irq %08x, CSIS irq %08x, frames %x -> %x), "
+         L"%d bytes, worst lane %d%% zero, level %d / p99 %d -> %a\n",
+         t + 1, F->Settle[t], Lines, Gain / 16, (Gain % 16) * 100 / 16, (Irq & BIT8) ? "frame done" : "no frame end", i, Irq, CsiIrq,
+         Fc0, Fc1, Changed, Worst, Mean, P99, Clean ? "clean" : "BAD");
+    if (Clean && (Keep != NULL)) {
+      CopyMem (Keep, P, Size);
+      Kept = 2;
+    } else if ((Keep != NULL) && (Changed > Size / 2) && (Kept == 0)) {
+      CopyMem (Keep, P, Size);
+      Kept = 1;
+    }
+    if (Clean) {
+      // auto-exposure: the level toward 120 of 959, without letting the brightest 1% clip (900)
+      Scale = (Mean != 0) ? (120 * 256) / Mean : 1024;
+      if ((P99 != 0) && ((900 * 256) / P99 < Scale)) {
+        Scale = (900 * 256) / P99;
+      }
+      Scale = MIN (MAX (Scale, 32), 2048);
+      if ((Scale >= 160) && (Scale <= 410)) {        // within x0.62 .. x1.6: good enough
+        Good = TRUE;
+        break;
+      }
+      {
+        UINT64  Want = ((UINT64)Lines * Gain * Scale) / 256;
+        UINT64  L = Want / 16;                       // lines at 1x
+        if (L <= F->LinesMax) {
+          Lines = (UINT32)MAX (L, 8);
+          Gain = 16;
+        } else {
+          Lines = F->LinesMax;
+          Gain = (UINT32)MIN (Want / F->LinesMax, F->GainMax);
+        }
+      }
+    }
   }
-  Log (L"  DMA %a\n", Stopped ? "stopped" : "did NOT stop (buffer kept)");
-  W32 (CF_CSIS0 + 4, R32 (CF_CSIS0 + 4) & ~1U);
-  W32 (CF_CMU_CSIS + 0x3060, Qch);
+  if (!Good && (Kept == 2)) {
+    Kept = 3;
+  }
+
+  W32 (F->Csis + 4, R32 (F->Csis + 4) & ~1U);
+  W32 (CF_CMU_CSIS + F->Qch, Qch);
   W32 (CF_CMU_TOP + 0x1848, Div);
   W32 (CF_CMU_TOP + 0x104C, Mux);
 
-  // 7. What arrived, and the frame to \r8s-cam0.raw (Pull-Logs.ps1 fetches it).
-  InvalidateDataCacheRange (P, Total);
-  for (i = 0; i < CF_GUARD; i++) {
-    GuardBad += (P[i] != 0xA5) + (P[CF_GUARD + CF_STRIDE * CF_H + i] != 0xA5);
-  }
-  for (i = 0; i < CF_STRIDE * CF_H; i++) {
-    UINT8  v = P[CF_GUARD + i];
-    Changed += (v != 0xA5);
-  }
-  for (k = 0; k < CF_H; k += 16) {          // the sampled pixel range (the first of each 5-byte group, top 8 bits)
-    for (i = 0; i < CF_STRIDE - 5; i += 5 * 16) {
-      UINT8  v = P[CF_GUARD + k * CF_STRIDE + i];
-      Lo = MIN (Lo, v); Hi = MAX (Hi, v);
+  if ((Keep != NULL) && (Kept != 0) && (mRoot != NULL)) {
+    EFI_FILE_PROTOCOL  *Fh;
+    UINTN              Len = Size;
+    if (!EFI_ERROR (mRoot->Open (mRoot, &Fh, (CHAR16 *)F->File, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0))) {
+      Fh->Delete (Fh);                               // an old, bigger file would keep its tail
     }
-  }
-  Log (L"  frame: %d of %d bytes written, guard bytes touched %d, sampled pixels %d..%d (of 255)\n",
-       Changed, CF_STRIDE * CF_H, GuardBad, Lo, Hi);
-  if ((Changed > 0) && (mRoot != NULL)) {
-    EFI_FILE_PROTOCOL  *F;
-    UINTN              Len = CF_STRIDE * CF_H;
-    if (!EFI_ERROR (mRoot->Open (mRoot, &F, L"\\r8s-cam0.raw", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0))) {
-      F->SetPosition (F, 0);
-      Status = F->Write (F, &Len, P + CF_GUARD);
-      F->Close (F);
-      Log (L"  saved \\r8s-cam0.raw (%d bytes, 2016x1512 RAW10 packed, stride 2528): %r\n", Len, Status);
+    if (!EFI_ERROR (mRoot->Open (mRoot, &Fh, (CHAR16 *)F->File, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0))) {
+      Status = Fh->Write (Fh, &Len, Keep);
+      Fh->Close (Fh);
+      Log (L"  saved %s (%s; %dx%d RAW10 packed, %d bytes a line): %r\n", F->File, KeptName[Kept], F->W, F->H, F->Stride, Status);
     }
+  } else {
+    Log (L"  nothing to save\n");
+  }
+
+Done:
+  if (Keep != NULL) {
+    FreePool (Keep);
   }
   if (Stopped) {
     gBS->FreePages (Buf, Pages);
@@ -2642,7 +2843,10 @@ CamTestOne (
     Log (L"  %s: %a  [0x0000] %04x  [0x0002] %04x  [0x0016] %04x  [0x0716] %04x  (model register 0x%04x)\n",
          C->Name, Ok ? "ANSWERS" : "no answer", Id, Rev, Sony, Hynix, C->IdReg);
     if (Ok && (Id == 0x20CD) && (C->Addr == 0x10) && CAM_OPT ("camframe")) {
-      CamFrame2ld (C->Addr);
+      CamFrame (&mCfRear, C->Addr);
+    }
+    if (Ok && (Sony == 0x0616) && (C->Addr == 0x1A) && CAM_OPT ("camframe")) {
+      CamFrame (&mCfFront, C->Addr);
     }
     if (CAM_OPT ("camscan")) {
       for (i = 0x08; i < 0x78; i++) {

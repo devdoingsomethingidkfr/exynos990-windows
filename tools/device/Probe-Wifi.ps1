@@ -12,7 +12,7 @@
     -Mode gputest  once: the GPU's power domain on, its clock set through ACPM, the
                  Mali-G77's ID registers logged. Windows then boots with the GPU on.
     -Mode camtest  once: power each camera, give it its clock, read its ID over I2C (logged).
-                 -CamOpts 0..3 (one camera), nomclk, vset, slow, keep, scan, frame (0,frame: one picture from the main camera to \r8s-cam0.raw) (docs/camera.md).
+                 -CamOpts 0..3 (one camera), nomclk, vset, slow, keep, scan, frame (frame: pictures from the main camera to \r8s-cam0.raw and the front to \r8s-cam1.raw; 0,frame / 1,frame: one of them) (docs/camera.md).
     -Mode boot -Gpu  the normal every-boot mode plus the GPU power-on (needed by r8sgpu.sys).
     -Mode boot -Perf -PerfMax  the big cores faster still: A76 2106, M5 1898 MHz (watch the heat; S:\gpuv.cmd T)
     -Mode boot -Perf  faster clocks every boot: memory 2028 MHz, A55 1456, A76 1794, GPU 572 (-PerfM5: M5 cores 1586 too)
