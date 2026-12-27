@@ -54,8 +54,10 @@ jobs:
       - name: Test-sign the drivers
         shell: pwsh
         run: |
+          # Valid from 2000: the phone has no clock that survives a power off, and a Windows that thinks it is
+          # earlier than the build refuses the certificate ("Signer Name: Unknown", every driver kept old).
           $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=r8s-woa test signing" `
-                    -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddYears(10)
+                    -CertStoreLocation Cert:\CurrentUser\My -NotBefore (Get-Date "2000-01-01") -NotAfter (Get-Date).AddYears(10)
           $signtool = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
           Get-ChildItem -Recurse out -Filter *.sys | ForEach-Object {
             & $signtool sign /v /fd sha256 /sha1 $cert.Thumbprint $_.FullName
