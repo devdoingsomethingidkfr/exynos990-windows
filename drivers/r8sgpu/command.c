@@ -1045,10 +1045,12 @@ NTSTATUS MwFlushMmu(MW_ADAPTER *A, ULONG64 Va, ULONG Pages, BOOLEAN ReleasePages
 
     /* MmuLock excludes other mappings. Synchronize excludes GPU resets
      * from each MMIO step, and the delay runs at the caller's lower IRQL. */
+    ULONG64 flushStart = MwTick();
     for (ULONG retry = 0; retry < 1000; retry++) {
         if (!Synchronize(A, SyncMmuFlush, &flush))
             return STATUS_DEVICE_NOT_READY;
         if (flush.Done) {
+            MwTickAdd(&A->MmuFlushTicks, &A->MmuFlushMaxTicks, flushStart);   /* r8s: Wd_MmuFlushUs* */
             A->MmuFlushes++;
             if (ReleasePages)
                 A->MmuMemFlushes++;

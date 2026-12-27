@@ -683,6 +683,17 @@ static void WatchdogTick(MW_WATCHDOG *W, ULONG Seconds)
         PutDword(key, L"Wd_VsyncTeHits", A->VsyncTeHits);
         PutDword(key, L"Wd_VsyncTeMiss", A->VsyncTeMiss);
         PutDword(key, L"Wd_VsyncTePolls", A->VsyncTePolls);
+        /* where a frame's time goes besides the GPU: a submission waiting for the GPU (submit -> start), the
+         * GPU idle while work was queued (gaps), the MMU flushes (each on the CPU, under the MMU lock) */
+        if (A->PerfHz != 0) {
+            PutDword(key, L"Wd_WaitUsAvg", A->WaitCount ? (ULONG)(A->WaitTicks / A->WaitCount * 1000000ULL / A->PerfHz) : 0);
+            PutDword(key, L"Wd_WaitUsMax", (ULONG)(A->WaitMaxTicks * 1000000ULL / A->PerfHz));
+            PutDword(key, L"Wd_GapCount", (ULONG)A->GapCount);
+            PutDword(key, L"Wd_GapUsAvg", A->GapCount ? (ULONG)(A->GapTicks / A->GapCount * 1000000ULL / A->PerfHz) : 0);
+            PutDword(key, L"Wd_GapUsMax", (ULONG)(A->GapMaxTicks * 1000000ULL / A->PerfHz));
+            PutDword(key, L"Wd_MmuFlushUsAvg", A->MmuFlushes ? (ULONG)(A->MmuFlushTicks / A->MmuFlushes * 1000000ULL / A->PerfHz) : 0);
+            PutDword(key, L"Wd_MmuFlushUsMax", (ULONG)(A->MmuFlushMaxTicks * 1000000ULL / A->PerfHz));
+        }
         PutDword(key, L"Wd_FpsMax", A->FpsMax);
         PutDword(key, L"Wd_FpsSmoothSeconds", A->FpsSmooth);
         PutDword(key, L"Wd_FpsMidSeconds", A->FpsMid);

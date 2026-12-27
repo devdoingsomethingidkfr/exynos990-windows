@@ -763,6 +763,7 @@ struct _MW_ADAPTER {
     ULONG64 FenceCount, FenceTicks, FenceMaxTicks;
     ULONG FenceHist[MW_PERF_BUCKETS];
     ULONG64 GapCount, GapTicks, GapMaxTicks;
+    ULONG64 MmuFlushTicks, MmuFlushMaxTicks;    /* r8s */
     ULONG GapHist[MW_PERF_BUCKETS];
     ULONG64 LastJobEndTick;     /* when the last chain was collected; 0 once the next has started */
     ULONG ReapIsr, ReapPoll, PollRuns;
