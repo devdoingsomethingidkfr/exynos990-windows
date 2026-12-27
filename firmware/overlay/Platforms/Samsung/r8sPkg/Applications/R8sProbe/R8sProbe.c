@@ -2618,10 +2618,10 @@ CamFrame (
                                  0x17110000, 0x1000, 0x17140000, 0x1000 };
   EFI_PHYSICAL_ADDRESS  Buf = 0xFFFFFFFF;
   UINTN                 Size = F->Stride * F->H, Total = Size + 2 * CF_GUARD, Pages = EFI_SIZE_TO_PAGES (Total), i, t;
-  UINT32                Csi4, Csi8, Csi704, Csi600, Csi690, Sys, Mux, Div, Qch, Irq, CsiIrq, Fc0, Fc1;
+  UINT32                Csi4, Csi8, Csi704, Csi600, Csi690, Sys, Mux, Div, Qch, Irq, CsiIrq, CsiErr, Fc0, Fc1, PhyOr, PhyAnd, Ms;
   UINT32                Lines = F->Lines0, Gain = F->Gain0, Changed, Worst, Mean, P99, GuardBad, Scale;
   UINT8                 *P, *Keep = NULL;
-  BOOLEAN               Stopped = TRUE, Good = FALSE, Clean;
+  BOOLEAN               Stopped = TRUE, Good = FALSE, Clean, Armed;
   EFI_STATUS            Status;
   UINT8                 Kept = 0;              // 0 nothing, 1 a damaged capture, 2 a clean one
   STATIC CONST CHAR16   *KeptName[] = { L"none", L"damaged: no clean capture", L"clean", L"clean, exposure not settled" };
@@ -2689,44 +2689,72 @@ CamFrame (
   }
   Csi4 = R32 (F->Csis + 4); Csi8 = R32 (F->Csis + 8); Csi704 = R32 (F->Csis + 0x704);
   Csi600 = R32 (F->Csis + 0x600); Csi690 = R32 (F->Csis + 0x690); Sys = R32 (CF_SYSREG);
-  Log (L"  receiver: CSIS %08x %08x %08x, sysreg %08x, PHY %08x\n", Csi4, Csi8, Csi704, Sys, R32 (F->Phy + 0x100));
+  Log (L"  receiver: CSIS %08x %08x %08x, sysreg %08x, PHY %08x; CMU_CSIS Q-channels 3058 %08x 3060 %08x 3064 %08x 3078 %08x 307C %08x, PMU 730 %08x\n",
+       Csi4, Csi8, Csi704, Sys, R32 (F->Phy + 0x100), R32 (CF_CMU_CSIS + 0x3058), R32 (CF_CMU_CSIS + 0x3060), R32 (CF_CMU_CSIS + 0x3064),
+       R32 (CF_CMU_CSIS + 0x3078), R32 (CF_CMU_CSIS + 0x307C), R32 (CF_PMU + 0x730));
 
   for (t = 0; t < CF_TRIES; t++) {
     SetMem (P - CF_GUARD, Total, 0xA5);
     WriteBackInvalidateDataCacheRange (P - CF_GUARD, Total);
     CfExposure (F, Addr, Lines, Gain);
     CfRxSetup (F, Csi4, Csi8, Csi704, Csi600, Csi690, Sys, F->Settle[t]);
-    CfDmaArm (F, (UINT32)(UINTN)P);
-    Fc0 = R32 (F->Csis + 0x500);
+    // The link first: stream on and wait for the CSIS's own VC0 frame counter (0x500) to move. Only then the DMA, so
+    // a link that never comes up (the front, run 4: the DMA then never stopped) never leaves a DMA armed.
     W32 (F->Csis + 0x14, R32 (F->Csis + 0x14));      // old sources (write 1 to clear)
-    Irq = 0; CsiIrq = 0;
+    W32 (F->Csis + 0x1C, R32 (F->Csis + 0x1C));
+    Fc0 = R32 (F->Csis + 0x500);
+    PhyOr = 0; PhyAnd = 0xFFFFFFFF; Irq = 0; CsiIrq = 0; CsiErr = 0; Armed = FALSE; Ms = 0;
     if (!CfStream (F, Addr, TRUE)) {
       Log (L"  try %d: stream on refused\n", t + 1);
     }
-    for (i = 0; i < 1500; i++) {
-      Irq |= R32 (F->Vc + 0x400 + 8);
+    for (i = 0; i < 400; i++) {
+      UINT32  Ps = R32 (F->Csis + 0x700);
+      PhyOr |= Ps; PhyAnd &= Ps;
       CsiIrq |= R32 (F->Csis + 0x14);
-      if (Irq & (BIT8 | BIT12)) {
+      CsiErr |= R32 (F->Csis + 0x1C);
+      if (R32 (F->Csis + 0x500) != Fc0) {
         break;
       }
       gBS->Stall (1000);
     }
-    CfStream (F, Addr, FALSE);
     Fc1 = R32 (F->Csis + 0x500);
+    if (Fc1 != Fc0) {
+      Log (L"  try %d: link up after %d ms (frames %x -> %x)\n", t + 1, i, Fc0, Fc1);
+      W32 (F->Csis + 0x14, R32 (F->Csis + 0x14));
+      W32 (F->Csis + 0x1C, R32 (F->Csis + 0x1C));
+      CsiIrq = 0; CsiErr = 0;
+      CfDmaArm (F, (UINT32)(UINTN)P);
+      Armed = TRUE;
+      for (Ms = 0; Ms < 1000; Ms++) {
+        Irq |= R32 (F->Vc + 0x400 + 8);
+        CsiIrq |= R32 (F->Csis + 0x14);
+        CsiErr |= R32 (F->Csis + 0x1C);
+        if (Irq & (BIT8 | BIT12)) {
+          break;
+        }
+        gBS->Stall (1000);
+      }
+    }
+    CfStream (F, Addr, FALSE);
+    if (!Armed) {
+      Log (L"  try %d: settle %d: NO frames on the link in 400 ms (PHY status or %08x and %08x, CSIS src0 %08x src1 %08x, "
+           L"CMN %08x, PHY ctrl %08x)\n", t + 1, F->Settle[t], PhyOr, PhyAnd, CsiIrq, CsiErr, R32 (F->Csis + 4), R32 (F->Csis + 0x704));
+      continue;
+    }
     Stopped = CfDmaStop (F);
     if (!Stopped) {
-      Log (L"  try %d: the DMA did NOT stop: buffer kept, no more tries\n", t + 1);
+      Log (L"  try %d: the DMA did NOT stop (DMA irq %08x): buffer kept, no more tries\n", t + 1, Irq);
       break;
     }
     CfLook (F, P, &Changed, &Worst, &Mean, &P99);
     for (i = 0, GuardBad = 0; i < CF_GUARD; i++) {
       GuardBad += ((P - CF_GUARD)[i] != 0xA5) + (P[Size + i] != 0xA5);
     }
-    Clean = (Irq & BIT8) && (Changed > Size / 2) && (Worst < 40) && (GuardBad == 0);
-    Log (L"  try %d: settle %d, exposure %d lines x%d.%02d: %a after %d ms (DMA irq %08x, CSIS irq %08x, frames %x -> %x), "
+    Clean = (Irq & BIT8) && (Changed > Size / 10 * 9) && (Worst < 40) && (GuardBad == 0);
+    Log (L"  try %d: settle %d, exposure %d lines x%d.%02d: %a after %d ms (DMA irq %08x, CSIS src0 %08x src1 %08x), "
          L"%d bytes, worst lane %d%% zero, level %d / p99 %d -> %a\n",
-         t + 1, F->Settle[t], Lines, Gain / 16, (Gain % 16) * 100 / 16, (Irq & BIT8) ? "frame done" : "no frame end", i, Irq, CsiIrq,
-         Fc0, Fc1, Changed, Worst, Mean, P99, Clean ? "clean" : "BAD");
+         t + 1, F->Settle[t], Lines, Gain / 16, (Gain % 16) * 100 / 16, (Irq & BIT8) ? "frame done" : "no frame end", Ms, Irq, CsiIrq,
+         CsiErr, Changed, Worst, Mean, P99, Clean ? "clean" : "BAD");
     if (Clean && (Keep != NULL)) {
       CopyMem (Keep, P, Size);
       Kept = 2;
