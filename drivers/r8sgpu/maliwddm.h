@@ -540,6 +540,7 @@ struct _MW_ADAPTER {
     /* r8s VsyncTe (default 1, with ScanOut's DECON mapped): each vsync is the panel's real frame
      * start (DECON FRAME_COUNT changing), looked for from 2 ms before it is due. */
     BOOLEAN VsyncTe, VsyncTeWatch;
+    ULONG FpsVsyncs, FpsLastFlips, FpsMax, FpsSmooth, FpsMid, FpsSlow;   /* r8s, VsyncTeTick */
     ULONG PanelHz;              /* r8s: measured at start (MwScanStart), 0 unknown */
     ULONG VsyncTeLast, VsyncTeHits, VsyncTeMiss, VsyncTePolls;
     LONGLONG VsyncTeFired;

@@ -1389,6 +1389,23 @@ static void VsyncTeTick(MW_ADAPTER *A)
         A->VsyncTeLast = fc;
         VsyncDpc(NULL, A, NULL, NULL);
         next = p - VSYNC_TE_EARLY;
+        /* frames per second the desktop really got, per second of vsyncs: busy seconds (an animation) split into
+         * smooth (>= 90% of the rate) and slow (under 60%), and the best second (Wd_Fps*) */
+        if (++A->FpsVsyncs >= (ULONG)(10000000LL / p)) {
+            ULONG got = A->ScanFlips - A->FpsLastFlips, rate = A->FpsVsyncs;
+            A->FpsLastFlips = A->ScanFlips;
+            A->FpsVsyncs = 0;
+            if (got > A->FpsMax)
+                A->FpsMax = got;
+            if (got >= rate / 4) {
+                if (got * 10 >= rate * 9)
+                    A->FpsSmooth++;
+                else if (got * 10 < rate * 6)
+                    A->FpsSlow++;
+                else
+                    A->FpsMid++;
+            }
+        }
     } else {
         next = VSYNC_TE_POLL;
     }
