@@ -1,6 +1,17 @@
 # Cameras
 
-Status: **stage 1 built, not tested.**
+Status: **main and front cameras take photos in the UEFI test (2026-12-27); r8scam 0.2 (main camera in Windows)
+built, not tested yet.**
+
+## Windows (r8scam 0.2)
+
+1. UEFI boot option: `.\Probe-Wifi.ps1 -Mode boot -Cam` (add your usual `-Gpu -Perf ...`). Every boot the UEFI turns
+   on the camera power domain, its D-TZPC (an SMC) and the camera rails; the sensors stay in reset.
+2. `r8scam.sys` wakes the main camera when an app opens it: Samsung's tables, CSIS0 C-PHY, WDMA2 streaming into 4
+   buffers, 960x720 YUY2 (2x2 Bayer bins, black level, grey-edge white balance, Jesvi-iOS's colour matrix, lens
+   shading, tone curve), auto-exposure, a contrast autofocus sweep about a second after opening.
+3. State: `S:\cam.cmd` in Windows writes `S:\r8s-cam.txt` (Services\r8scam\Status: Phase, SensorId, Frames,
+   exposure, white balance, AfLens); `Pull-Logs.ps1` fetches it.
 
 | Camera | Sensor | I2C | Master clock | Reset |
 |---|---|---|---|---|
