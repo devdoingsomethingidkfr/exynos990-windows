@@ -22,7 +22,14 @@ $null = Get-PartitionNode "win"
 $repo = "/tmp/w/Windows/System32/DriverStore/FileRepository"
 
 if ($ClearJournal) {
-    $fix = Invoke-PhoneShell ("umount /tmp/w 2>/dev/null; f=`$(command -v ntfsfix || ls /system/bin/ntfsfix 2>/dev/null); " +
+    # TWRP has no ntfsfix: a static ARM64 build of ntfs-3g's (GPL-2.0, github.com/tuxera/ntfs-3g) next to this
+    # script in bin\, copied to the phone's /tmp for this run only.
+    $own = Join-Path $PSScriptRoot "bin\ntfsfix"
+    if (Test-Path $own) {
+        Invoke-Adb push $own /tmp/r8s-ntfsfix | Out-Null
+        Invoke-PhoneShell "chmod 755 /tmp/r8s-ntfsfix" | Out-Null
+    }
+    $fix = Invoke-PhoneShell ("umount /tmp/w 2>/dev/null; f=`$(ls /tmp/r8s-ntfsfix 2>/dev/null || command -v ntfsfix || ls /system/bin/ntfsfix 2>/dev/null); " +
         "if [ -z `"`$f`" ]; then echo NO-NTFSFIX; else `$f /dev/block/by-name/win 2>&1; echo exit=`$?; fi")
     Write-Host "ntfsfix:`n$fix"
     if ($fix -match 'NO-NTFSFIX') { throw "TWRP has no ntfsfix: nothing changed (tell Claude)" }
