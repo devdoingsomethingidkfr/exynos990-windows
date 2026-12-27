@@ -146,12 +146,19 @@ static VOID ThermalThread(PVOID Ctx)
 
     /* ACPM does not answer FREQ_GET here (it reads 0; Jesvi-iOS saw the same, run 20). The clocks to come
      * back to are -Perf's when the GPU's PLL says the UEFI set them (572 MHz or more), else no step is taken. */
-    BOOLEAN perf = MwGpuClkHzNow(A) >= 500000000u;
+    /* (decided at the first reading, a second in: the driver reads the GPU's PLL after this thread starts) */
+    BOOLEAN perfKnown = FALSE;
     for (ULONG d = 0; d < ARRAYSIZE(kDom); d++)
-        start[d] = perf ? kDom[d].Perf : 0;
-    MwLog(A, L"ThermalPerf", perf);
+        start[d] = 0;
     while (KeWaitForSingleObject(&gStop, Executive, KernelMode, FALSE, &second) == STATUS_TIMEOUT) {
         LONG t[4], worst = MINLONG;
+        if (!perfKnown) {
+            BOOLEAN perf = MwGpuClkHzNow(A) >= 500000000u;
+            for (ULONG d = 0; d < ARRAYSIZE(kDom); d++)
+                start[d] = perf ? kDom[d].Perf : 0;
+            MwLog(A, L"ThermalPerf", perf);
+            perfKnown = TRUE;
+        }
         for (ULONG z = 0; z < 4; z++) {
             t[z] = ReadTemp(z);
             if (t[z] == MINLONG)
