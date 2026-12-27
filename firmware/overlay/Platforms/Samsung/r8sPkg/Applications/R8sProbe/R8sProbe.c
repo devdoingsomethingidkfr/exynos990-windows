@@ -2720,11 +2720,17 @@ CamFrame (
     Fc1 = R32 (F->Csis + 0x500);
     if (Fc1 != Fc0) {
       Log (L"  try %d: link up after %d ms (frames %x -> %x)\n", t + 1, i, Fc0, Fc1);
+      // Arm the DMA only between frames: the front's frame (2518 lines, 2448 of them picture) has almost no gap,
+      // and a DMA switched on mid-frame flags an error and never stops (run 5: DMA irq 0x1011). So stream off,
+      // arm, stream on again.
+      CfStream (F, Addr, FALSE);
+      gBS->Stall (60000);
       W32 (F->Csis + 0x14, R32 (F->Csis + 0x14));
       W32 (F->Csis + 0x1C, R32 (F->Csis + 0x1C));
       CsiIrq = 0; CsiErr = 0;
       CfDmaArm (F, (UINT32)(UINTN)P);
       Armed = TRUE;
+      CfStream (F, Addr, TRUE);
       for (Ms = 0; Ms < 1000; Ms++) {
         Irq |= R32 (F->Vc + 0x400 + 8);
         CsiIrq |= R32 (F->Csis + 0x14);
@@ -2743,14 +2749,18 @@ CamFrame (
     }
     Stopped = CfDmaStop (F);
     if (!Stopped) {
-      Log (L"  try %d: the DMA did NOT stop (DMA irq %08x): buffer kept, no more tries\n", t + 1, Irq);
+      Log (L"  try %d: the DMA did NOT stop (DMA irq %08x, error %08x, CSIS src0 %08x src1 %08x): buffer kept, no more tries\n",
+           t + 1, Irq, R32 (F->Vc + 0x400 + 0x18), CsiIrq, CsiErr);
       break;
     }
     CfLook (F, P, &Changed, &Worst, &Mean, &P99);
     for (i = 0, GuardBad = 0; i < CF_GUARD; i++) {
       GuardBad += ((P - CF_GUARD)[i] != 0xA5) + (P[Size + i] != 0xA5);
     }
-    Clean = (Irq & BIT8) && (Changed > Size / 10 * 9) && (Worst < 40) && (GuardBad == 0);
+    Clean = (Irq & BIT8) && !(Irq & BIT12) && (Changed > Size / 10 * 9) && (Worst < 40) && (GuardBad == 0);
+    if (Irq & BIT12) {
+      Log (L"  try %d: DMA error %08x\n", t + 1, R32 (F->Vc + 0x400 + 0x18));
+    }
     Log (L"  try %d: settle %d, exposure %d lines x%d.%02d: %a after %d ms (DMA irq %08x, CSIS src0 %08x src1 %08x), "
          L"%d bytes, worst lane %d%% zero, level %d / p99 %d -> %a\n",
          t + 1, F->Settle[t], Lines, Gain / 16, (Gain % 16) * 100 / 16, (Irq & BIT8) ? "frame done" : "no frame end", Ms, Irq, CsiIrq,
