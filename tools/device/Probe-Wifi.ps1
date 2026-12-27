@@ -14,6 +14,7 @@
     -Mode camtest  once: power each camera, give it its clock, read its ID over I2C (logged).
                  -CamOpts 0..3 (one camera), nomclk, vset, slow, keep, scan, frame (frame: pictures from the main camera to \r8s-cam0.raw and the front to \r8s-cam1.raw; 0,frame / 1,frame: one of them) (docs/camera.md).
     -Mode boot -Gpu  the normal every-boot mode plus the GPU power-on (needed by r8sgpu.sys).
+    -Mode boot -Cam  also the cameras' power (domain, rails; sensors held in reset) for r8scam.sys.
     -Mode boot -Perf -PerfMax  the big cores faster still: A76 2106, M5 1898 MHz (watch the heat; S:\gpuv.cmd T)
     -Mode boot -Perf  faster clocks every boot: memory 2028 MHz, A55 1456, A76 1794, GPU 572 (-PerfM5: M5 cores 1586 too)
     -Mode boot -GpuMhz 702  ask the power controller (ACPM) for that GPU clock at every boot (572, 702, 800 ...)
@@ -38,6 +39,7 @@ param(
     [switch]$NoGpu,     # with -Mode boot: switch the GPU off so Windows doesn't load r8sgpu (rescue)
     [switch]$Perf,      # with -Mode boot: memory 2028 MHz, A55 1456, A76 1794, GPU 572 every boot (Jesvi-iOS's values, docs/gpu.md)
     [switch]$PerfM5,    # with -Perf: also the M5 big cores at 1586 MHz (asked last)
+    [switch]$Cam,       # with -Mode boot: power the cameras' domain and rails every boot (for r8scam.sys)
     [switch]$NoLog,     # with -Mode boot: hide the log device so r8slog.sys does not load (rescue when it stops Windows)
     [switch]$PerfMax,   # with -Perf: Jesvi-iOS's frame clocks for the big cores, A76 2106 and M5 1898 MHz
     [ValidateRange(0, 900)][int]$GpuMhz = 0,  # with -Mode boot: ask ACPM for this GPU clock every boot (0: leave the bootloader's 260 MHz)
@@ -123,6 +125,7 @@ try {
     foreach ($o in $GpuOpts) { $text += " gpu$o" }
     if ($GpuMhz -gt 0 -and -not $NoGpu) { $text += " gpuclk=$GpuMhz" }
     if ($NoLog -and $Mode -eq "boot") { $text += " nolog" }
+    if ($Cam -and $Mode -eq "boot") { $text += " campower" }
     if ($Perf -and $Mode -eq "boot") { $text += $(if ($PerfMax) { " perfmax" } elseif ($PerfM5) { " perfm5" } else { " perf" }) }
     foreach ($o in $CamOpts) { $text += " cam$o" }
     [IO.File]::WriteAllText($cfgLocal, $text, [Text.Encoding]::ASCII)

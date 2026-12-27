@@ -31,6 +31,7 @@
 extern "C" {
 #include <wdm.h>
 }
+#include "r8scamhw.h"
 
 #include <windef.h>
 #include <stdio.h>
@@ -88,7 +89,7 @@ const int DebugLevel = DEBUGLVL_TERSE;
 //
 // The number of ranges supported on the capture pin.
 //
-#define CAPTURE_PIN_DATA_RANGE_COUNT 2
+#define CAPTURE_PIN_DATA_RANGE_COUNT 1
 
 //
 // CAPTURE_FILTER_PIN_COUNT:

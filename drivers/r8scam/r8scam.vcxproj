@@ -36,6 +36,7 @@
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <TreatWarningAsError>false</TreatWarningAsError>
+      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..\..\firmware\overlay\Platforms\Samsung\r8sPkg\Applications\R8sProbe;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>UNICODE;_UNICODE;_WIN2K_COMPAT_SLIST_USAGE;_NO_SYS_GUID_OPERATOR_EQ_;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
@@ -54,6 +55,7 @@
     <ClCompile Include="hwsim.cpp" />
     <ClCompile Include="image.cpp" />
     <ClCompile Include="purecall.c" />
+    <ClCompile Include="r8scamhw.c" />
     <ResourceCompile Include="r8scam.rc" />
   </ItemGroup>
   <ItemGroup>

@@ -744,50 +744,16 @@ Return Value:
     if (m_HardwareState == HardwareRunning) {
     
         //
-        // Generate a "time stamp" just to overlay it onto the capture image.
-        // It makes it more exciting than bars that do nothing.
+        // r8s-woa: the main camera's newest picture (YUY2 960x720); the test bars only for another format.
         //
-        LONGLONG PtsRel = ((m_InterruptTime + 1) * m_TimePerFrame);
-    
-        ULONG Min = (ULONG)(PtsRel / 600000000);
-        ULONG RemMin = (ULONG)(PtsRel % 600000000);
-        ULONG Sec = (ULONG)(RemMin / 10000000);
-        ULONG RemSec = (ULONG)(RemMin % 10000000);
-        ULONG Hund = (ULONG)(RemSec / 100000);
-    
-        //
-        // Synthesize a buffer in scratch space.
-        //
-        m_ImageSynth -> SynthesizeBars ();
-    
-        CHAR Text [256];
-        Text[0] = '\0';
-        (void) RtlStringCbPrintfA(Text, sizeof(Text), "%ld:%02ld.%02ld", Min, Sec, Hund);
-    
-        //
-        // Overlay a clock onto the scratch space image.
-        //
-        m_ImageSynth -> OverlayText (
-            POSITION_CENTER,
-            (m_Height - 28),
-            1,
-            Text,
-            BLACK,	
-            WHITE
-            );
-    
-        //
-        // Overlay a counter of skipped frames onto the scratch image.
-        //
-        (void) RtlStringCbPrintfA(Text, sizeof(Text), "r8s-woa camera 0.1: test picture, no sensor yet (skipped %ld)", m_NumFramesSkipped);
-        m_ImageSynth -> OverlayText (
-            10,
-            10,
-            1,
-            Text,
-            TRANSPARENT,
-            BLUE
-            );
+        if (!(m_ImageSynth -> GetBytesPerPixel () == 2 &&
+              R8sCamCopyFrame (m_SynthesisBuffer, m_Width, m_Height, m_Width * 2))) {
+            m_ImageSynth -> SynthesizeBars ();
+            CHAR Text [256];
+            Text[0] = '\0';
+            (void) RtlStringCbPrintfA(Text, sizeof(Text), "r8s-woa camera: only 960x720 YUY2 shows the camera (skipped %ld)", m_NumFramesSkipped);
+            m_ImageSynth -> OverlayText (10, 10, 1, Text, TRANSPARENT, BLUE);
+        }
 
         //
         // Fill scatter gather buffers

@@ -3199,6 +3199,55 @@ CamTest (
   }
 }
 
+//
+// "campower" in the boot mode (Probe-Wifi.ps1 -Cam): what Windows' r8scam.sys cannot do itself, every boot. The CSIS
+// power domain and its D-TZPC (an SMC: secure firmware), the MIPI receiver rails (LDO5S/LDO6S on the sub PMIC) and
+// the main and front cameras' rails (ACPM: the GPU driver owns ACPM in Windows). The sensors stay in reset with no
+// master clock: r8scam.sys wakes them when the Camera app opens one.
+//
+STATIC
+BOOLEAN
+CamPowerForWindows (
+  IN BOOLEAN  Ipc
+  )
+{
+  UINT32  c, i;
+
+  if (!Ipc || !MapIo (CAM_ALIVE, 0x1000, L"ALIVE pinctrl") || !MapIo (CAM_CMGP, 0x1000, L"CMGP pinctrl") ||
+      !MapIo (CAM_PERIC0, 0x1000, L"PERIC0 pinctrl") || !MapIo (CAM_PERIC1, 0x1000, L"PERIC1 pinctrl") ||
+      !MapIo (CAM_CMU_TOP, 0x4000, L"CMU_TOP") || !MapIo (CF_PMU, 0x4000, L"PMU"))
+  {
+    return FALSE;
+  }
+  if (!(R32 (CF_PMU + 0x1D84) & 1)) {
+    W32 (CF_PMU + 0x1D80, R32 (CF_PMU + 0x1D80) | 1);
+    CfWait (CF_PMU + 0x1D84, 1, 1, 20000);
+  }
+  if (!(R32 (CF_PMU + 0x1D84) & 1)) {
+    Log (L"cameras: the CSIS domain does not power on\n");
+    return FALSE;
+  }
+  Log (L"cameras: CSIS D-TZPC SMC answers %lx\n", R8sSmc (0x82000410ULL, 1, 0x17010204ULL, 2));
+  if (!CamMipiRails ()) {
+    return FALSE;
+  }
+  W32 (CF_PMU + 0x0730, R32 (CF_PMU + 0x0730) | 1);           // MIPI PHY isolation off
+  CamLdo (&mCamVddio, TRUE);
+  for (c = 0; c < 2; c++) {                                    // main and front
+    CONST CAM_SENSOR  *C = &mCams[c];
+    GpioOut (C->Reset.Bank, C->Reset.Pin, 0);
+    for (i = 0; i < 2; i++) {
+      if (C->LdoEn[i].Bank != 0) {
+        GpioOut (C->LdoEn[i].Bank, C->LdoEn[i].Pin, 1);
+      }
+    }
+    for (i = 0; (i < 4) && (C->Ldo[i].Reg != 0); i++) {
+      CamLdo (&C->Ldo[i], TRUE);
+    }
+  }
+  return TRUE;
+}
+
 STATIC
 VOID
 SndTest (
@@ -3462,6 +3511,13 @@ R8sProbeMain (
     }
     if (AsciiStrStr (Mode, "gputest") != NULL) {
       goto Done;
+    }
+  }
+  if (mBootMode && (AsciiStrStr (Mode, "campower") != NULL)) {
+    BOOLEAN  CamOk = CamPowerForWindows (Ipc);
+    Log (L"cameras: %a\n", CamOk ? "powered for Windows" : "FAILED");
+    if (mQuiet) {
+      Print (L"Cameras: %a\n", CamOk ? "powered" : "failed");
     }
   }
   if (mBootMode) {

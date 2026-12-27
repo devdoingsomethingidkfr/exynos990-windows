@@ -305,6 +305,13 @@ Return Value:
     // resources and make changes on 2nd start.
     //
     if (NT_SUCCESS(Status) && (!m_Device -> Started)) {
+        //
+        // r8s-woa: the camera's registers and frame buffers (the sensor stays off until a pin runs).
+        //
+        Status = R8sCamHwInit ();
+    }
+
+    if (NT_SUCCESS(Status) && (!m_Device -> Started)) {
 
         m_HardwareSimulation = new (NonPagedPoolNx, 'miSH') CHardwareSimulation (this);
         if (!m_HardwareSimulation) {
@@ -358,6 +365,8 @@ Return Value:
 {
 
     PAGED_CODE();
+
+    R8sCamHwDone ();                    // r8s-woa
 
     if (m_DmaAdapterObject) {
         //
@@ -583,6 +592,8 @@ Return Value:
     m_LastMappingsCompleted = 0;
     m_InterruptTime = 0;
 
+    (void) R8sCamStart ();              // r8s-woa: the main camera streams into its own buffers
+
     return
         m_HardwareSimulation -> Start (
             m_ImageSynth,
@@ -669,8 +680,9 @@ Return Value:
 
     PAGED_CODE();
 
-    return
-        m_HardwareSimulation -> Stop ();
+    NTSTATUS Status = m_HardwareSimulation -> Stop ();
+    R8sCamStop ();                      // r8s-woa
+    return Status;
 
 }
 

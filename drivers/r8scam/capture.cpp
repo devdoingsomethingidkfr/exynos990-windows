@@ -41,10 +41,10 @@
 #pragma code_seg("PAGE")
 #endif // ALLOC_PRAGMA
 
-#define DMAX_X 320
-#define DMAX_Y 240
-#define D_X 320
-#define D_Y 240
+#define DMAX_X 960     // r8s-woa: the main camera, 2x2-binned centre of 2016x1512
+#define DMAX_Y 720
+#define D_X 960
+#define D_Y 720
 
 CCapturePin::
 CCapturePin (
@@ -1660,6 +1660,5 @@ DECLARE_SIMPLE_FRAMING_EX (
 const 
 PKSDATARANGE 
 CapturePinDataRanges [CAPTURE_PIN_DATA_RANGE_COUNT] = {
-    (PKSDATARANGE) &FormatYUY2_Capture,
-    (PKSDATARANGE) &FormatRGB24Bpp_Capture
+    (PKSDATARANGE) &FormatYUY2_Capture      // r8s-woa: YUY2 only (the camera's format)
     };
