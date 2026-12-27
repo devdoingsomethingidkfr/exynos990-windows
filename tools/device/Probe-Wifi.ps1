@@ -11,6 +11,7 @@
                  supply's PMIC registers, read through ACPM. Nothing is switched on.
     -Mode gputest  once: the GPU's power domain on, its clock set through ACPM, the
                  Mali-G77's ID registers logged. Windows then boots with the GPU on.
+    -Mode shubtest  once: the sensor hub (gyro, accelerometer...): power, SPI, its ROM, its patch (docs/sensors.md).
     -Mode camtest  once: power each camera, give it its clock, read its ID over I2C (logged).
                  -CamOpts 0..3 (one camera), nomclk, vset, slow, keep, scan, frame (frame: pictures from the main camera to \r8s-cam0.raw and the front to \r8s-cam1.raw; 0,frame / 1,frame: one of them) (docs/camera.md).
     -Mode boot -Gpu  the normal every-boot mode plus the GPU power-on (needed by r8sgpu.sys).
@@ -35,7 +36,7 @@
   this was added; this script adds the lines to an older one).
 #>
 param(
-    [ValidateSet("acpm", "wifi", "boot", "usbtest", "sndtest", "gputest", "camtest", "dputest")][string]$Mode = "acpm",
+    [ValidateSet("acpm", "wifi", "boot", "usbtest", "sndtest", "gputest", "camtest", "dputest", "shubtest")][string]$Mode = "acpm",
     [switch]$Gpu,       # with -Mode boot: also power the GPU on every boot (for r8sgpu.sys)
     [switch]$NoGpu,     # with -Mode boot: switch the GPU off so Windows doesn't load r8sgpu (rescue)
     [switch]$Perf,      # with -Mode boot: memory 2028 MHz, A55 1456, A76 1794, GPU 572 every boot (Jesvi-iOS's values, docs/gpu.md)
@@ -47,6 +48,7 @@ param(
     [ValidateRange(0, 900)][int]$GpuMhz = 0,  # with -Mode boot: ask ACPM for this GPU clock every boot (0: leave the bootloader's 260 MHz)
     [ValidateSet("0", "1", "2", "3", "nomclk", "vset", "slow", "keep", "scan", "frame")][string[]]$CamOpts = @(),  # camtest variants (docs/camera.md)
     [ValidateSet("low", "mid", "nodvfs", "noprep", "bus", "gates", "s2mpu", "s2mpuw")][string[]]$GpuOpts = @(),  # GPU power-on variants (docs/gpu.md)
+    [ValidateRange(1, 4)][int]$ShubStep = 4,  # with -Mode shubtest: 1 look, 2 + power and SPI, 3 + ROM sync and version, 4 + the patch
     [switch]$Off,       # remove the cfg (stops "boot" mode)
     [string]$Probe = "",
     [switch]$Reboot
@@ -131,6 +133,7 @@ try {
     if ($Mic -and $Mode -eq "boot") { $text += " micpower" }
     if ($Perf -and $Mode -eq "boot") { $text += $(if ($PerfMax) { " perfmax" } elseif ($PerfM5) { " perfm5" } else { " perf" }) }
     foreach ($o in $CamOpts) { $text += " cam$o" }
+    if ($Mode -eq "shubtest" -and $ShubStep -lt 4) { $text += " shub$ShubStep" }
     [IO.File]::WriteAllText($cfgLocal, $text, [Text.Encoding]::ASCII)
     Invoke-Adb push $cfgLocal /tmp/esp/r8s-probe.cfg | Out-Null
     Remove-Item $cfgLocal
@@ -147,6 +150,16 @@ try {
     if (Test-Path $wfw) {
         Write-Host "Copying wlanfw20.mbn to the esp (\EFI\r8s\wlanfw.bin)"
         Invoke-Adb push $wfw /tmp/esp/EFI/r8s/wlanfw.bin | Out-Null
+    }
+    if ($Mode -eq "shubtest") {
+        # The sensor hub's RAM patch (Samsung's bbd_patch_file_r8.h as binary; Broadcom's, kept out of the repository)
+        $shub = Join-Path $script:DefaultDataDir "fw-sensors\bcm_sensorhub_a1.bin"
+        if (Test-Path $shub) {
+            Write-Host "Copying the sensor hub's patch to the esp (\r8s-shub.bin)"
+            Invoke-Adb push $shub /tmp/esp/r8s-shub.bin | Out-Null
+        } else {
+            Write-Host "No <work folder>\fw-sensors\bcm_sensorhub_a1.bin: the hub test stops before the patch." -ForegroundColor Yellow
+        }
     }
     Invoke-PhoneShell "rm -f /tmp/esp/r8s-probe.txt" | Out-Null
     Write-Host (Invoke-PhoneShell "ls -l /tmp/esp/r8s-probe.cfg /tmp/esp/EFI/r8s/ 2>&1")

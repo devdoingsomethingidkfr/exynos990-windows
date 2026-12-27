@@ -3349,6 +3349,769 @@ CamPowerForWindows (
   return TRUE;
 }
 
+// ---------------------------------------------------------------- sensor hub ("shubtest")
+//
+// The S20 FE's motion sensors sit behind the MCU inside the Broadcom BCM4775 B1 GNSS chip ("ssp,BCM4773"): SPI 14 and
+// five pins, pin for pin the S20's (exynos9830-sensorhub_03.dtsi; Jesvi-iOS's redwood_ssp.c works with the same).
+// This test powers it, sets up the SPI, wakes its ROM (autobaud burst, transport sync, version), sends it the S20 FE's
+// RAM patch (\r8s-shub.bin, from Samsung's bbd_patch_file_r8.h, put there by Probe-Wifi.ps1), starts it and asks the
+// version again. Written from the protocol facts in Samsung's GPL drivers/sensorhub/brcm/bbdpl/ and Jesvi-iOS's notes:
+//   SSI      SPI frames [0x58 write / 0x50 read][u16 length LE][bytes] (+2 zero bytes after a write's data, where the
+//            hub says how many it took); its first MISO byte is a status, the next two how much it has
+//   packets  ESC(0xB0) 0x00 [seq][size][flags][details by flag bit][payload][CRC-8] ESC 0x01, 0xB0/0x11/0x13 escaped
+//            (0x03/0x04/0x05); CRC-8 poly 0x4D from 0 over size..payload, nibbles swapped
+//   RPCs     [id][len][data], id/len one byte below 0x80, else two (big-endian, bit 15 set)
+// Steps (shubtest words): shub1 look only; shub2 + power and SPI and one read; shub3 + ROM sync and version;
+// default (shubtest alone) also the patch and its start.
+//
+#define SH_SPI          0x10650000
+#define SH_USI_MODE     0x10421044
+#define SH_CMU_PERIC0   0x10400000
+#define SH_CMU_TOP      0x1A330000
+#define SH_PERIC0_PIN   0x10430000      // gpp3 +0x60
+#define SH_PERIC1_PIN   0x10730000      // gpp6 +0x20, gpb0 +0xE0
+#define SH_ALIVE_PIN    0x15850000      // gpa0 +0x00, gpa1 +0x20
+#define SH_CMGP_PIN     0x15C30000      // gpm19 +0x260
+#define SH_GPP3         (SH_PERIC0_PIN + 0x60)
+#define SH_GPP6         (SH_PERIC1_PIN + 0x20)
+#define SH_GPB0         (SH_PERIC1_PIN + 0xE0)
+#define SH_GPA0         (SH_ALIVE_PIN + 0x00)
+#define SH_GPA1         (SH_ALIVE_PIN + 0x20)
+#define SH_GPM19        (SH_CMGP_PIN + 0x260)
+#define SH_FIFO         64
+#define SH_FRAME        2048
+#define SH_TLMAX        1100
+#define SH_ESC          0xB0
+#define SH_PATCH_ENTRY  0x00800161
+
+STATIC UINT8   mShTx[SH_FRAME + 8], mShRx[SH_FRAME + 8], mShStatus;
+STATIC UINT32  mShSpiErr, mShFrames, mShBytesIn, mShGarbage, mShBadPkt, mShPackets;
+// transport layer state
+STATIC UINT8   mShTxSeq, mShTxRel, mShRxSeq, mShRxRel, mShRelAcked;
+STATIC BOOLEAN mShRxRelAny, mShRelAckSeen, mShRelNacked, mShSynced, mShVerSeen, mShAckWant;
+STATIC UINT16  mShAckFlags;
+STATIC UINT8   mShAckRel;
+STATIC UINT32  mShVer[3], mShUnacked;
+// receiver (unescape)
+STATIC UINT8   mShPkt[SH_TLMAX + 32];
+STATIC UINTN   mShPktLen;
+STATIC BOOLEAN mShInPkt, mShEsc;
+
+STATIC UINT32 ShPin (UINTN Bank, UINT32 Pin) { return (R32 (Bank + 4) >> Pin) & 1; }
+STATIC VOID   ShOut (UINTN Bank, UINT32 Pin, UINT32 V) { GpioOut (Bank, Pin, V); }
+STATIC VOID   ShPull (UINTN Bank, UINT32 Pin, UINT32 Pud) { W32 (Bank + 8, (R32 (Bank + 8) & ~(0xFU << (Pin * 4))) | (Pud << (Pin * 4))); }
+
+// ---- the SPI (USI14 of PERIC0), polled, chip select by SLAVE_SEL bit 0
+STATIC UINT32 ShRxLevel (UINT32 St) { return (St >> 15) & (2 * SH_FIFO - 1); }
+STATIC UINT32 ShTxLevel (UINT32 St) { return (St >> 6) & (2 * SH_FIFO - 1); }
+
+STATIC VOID
+ShFlush (VOID)
+{
+  UINT32  Ch = R32 (SH_SPI + 0x00) & ~3U, i;
+  W32 (SH_SPI + 0x20, 0);
+  W32 (SH_SPI + 0x00, Ch);
+  W32 (SH_SPI + 0x00, Ch | BIT5);                 // software reset while both FIFOs empty
+  for (i = 0; (i < 1000) && ShTxLevel (R32 (SH_SPI + 0x14)); i++) {
+    gBS->Stall (1);
+  }
+  for (i = 0; (i < 1000) && ShRxLevel (R32 (SH_SPI + 0x14)); i++) {
+    (VOID)R32 (SH_SPI + 0x1C);
+  }
+  W32 (SH_SPI + 0x00, Ch);
+  W32 (SH_SPI + 0x24, 0x1E);
+  W32 (SH_SPI + 0x24, 0);
+}
+
+STATIC VOID
+ShSpiSetup (VOID)
+{
+  STATIC CONST UINT16  Gates[] = { 0x20D8, 0x2084, 0x20A4 };   // RSTNSYNC_CLK_PERIC0_USI14_USI, TOP1 IPCLK_5, TOP1 PCLK_5
+  UINT32               i;
+
+  for (i = 0; i < ARRAY_SIZE (Gates); i++) {
+    W32 (SH_CMU_PERIC0 + Gates[i], R32 (SH_CMU_PERIC0 + Gates[i]) | BIT20 | BIT21);
+  }
+  W32 (SH_CMU_PERIC0 + 0x3058, R32 (SH_CMU_PERIC0 + 0x3058) | 3);            // Q-channel USI14_USI
+  W32 (SH_CMU_PERIC0 + 0x1820, (R32 (SH_CMU_PERIC0 + 0x1820) & ~0xFU) | 15);  // IP clock / 16: 25 MHz, SCLK 6.25 MHz
+  SndWait (SH_CMU_PERIC0 + 0x1820, BIT16, 0, 1000);
+  W32 (SH_USI_MODE, 2);                                                       // the USI as an SPI
+  for (i = 4; i < 8; i++) {                                                   // gpp3-4..7: the bus, function 2, no pull
+    ShPull (SH_GPP3, i, 0);
+    GpioFunc (SH_GPP3, i, 2);
+  }
+  W32 (SH_SPI + 0xC4, 0);                         // USI_CON: out of reset
+  W32 (SH_SPI + 0x0C, BIT0);                      // chip select inactive
+  W32 (SH_SPI + 0x10, 0);
+  W32 (SH_SPI + 0x08, 0);
+  W32 (SH_SPI + 0x20, 0);
+  W32 (SH_SPI + 0x24, 0x1E);
+  W32 (SH_SPI + 0x24, 0);
+  W32 (SH_SPI + 0x28, 0);                         // 8-bit words, no swap
+  W32 (SH_SPI + 0x00, BIT2 | BIT3);               // master, mode 3 (CPOL, CPHA), channels off
+  W32 (SH_SPI + 0x08, 0x3FFU << 19);              // byte-wide, no DMA, longest trailing count
+  W32 (SH_SPI + 0x2C, 0);                         // feedback delay 0
+  ShFlush ();
+}
+
+// one transfer of Len bytes (chip select held), half a FIFO at a time
+STATIC BOOLEAN
+ShXfer (UINT32 Len)
+{
+  UINT32  Done = 0, n, Got, i, t, St;
+
+  W32 (SH_SPI + 0x0C, 0);
+  while (Done < Len) {
+    n = MIN (Len - Done, SH_FIFO / 2);
+    ShFlush ();
+    for (i = 0; i < n; i++) {
+      W32 (SH_SPI + 0x18, mShTx[Done + i]);
+    }
+    W32 (SH_SPI + 0x00, R32 (SH_SPI + 0x00) | 3);
+    for (Got = 0, t = 0; (Got < n) && (t < 10000); ) {
+      St = R32 (SH_SPI + 0x14);
+      if (ShRxLevel (St)) {
+        mShRx[Done + Got++] = (UINT8)R32 (SH_SPI + 0x1C);
+      } else {
+        gBS->Stall (1);
+        t++;
+      }
+    }
+    W32 (SH_SPI + 0x00, R32 (SH_SPI + 0x00) & ~3U);
+    if (Got != n) {
+      if (mShSpiErr++ < 3) {
+        Log (L"shub: SPI stopped at %u of %u (STATUS %08x CH_CFG %08x)\n", Done + Got, Len, R32 (SH_SPI + 0x14), R32 (SH_SPI + 0x00));
+      }
+      ShFlush ();
+      W32 (SH_SPI + 0x0C, BIT0);
+      return FALSE;
+    }
+    Done += n;
+  }
+  W32 (SH_SPI + 0x0C, BIT0);
+  return TRUE;
+}
+
+STATIC VOID
+ShLogFrame (CONST CHAR16 *Dir, CONST UINT8 *P, UINTN N)
+{
+  CHAR16  Line[3 * 20 + 1];
+  UINTN   i, k = 0;
+  if (mShFrames++ >= 40) {
+    return;
+  }
+  for (i = 0; (i < N) && (i < 20); i++) {
+    k += UnicodeSPrint (Line + k, sizeof (Line) - k * sizeof (CHAR16), L"%02x ", P[i]);
+  }
+  Line[k] = 0;
+  Log (L"shub: spi %s %u: %s%s\n", Dir, N, Line, (N > 20) ? L"..." : L"");
+}
+
+// ---- packets
+STATIC UINT8
+ShCrc8 (CONST UINT8 *P, UINTN N)
+{
+  UINT8  C = 0;
+  UINTN  b;
+  while (N-- > 0) {
+    C ^= *P++;
+    for (b = 0; b < 8; b++) {
+      C = (C & 0x80) ? (UINT8)((C << 1) ^ 0x4D) : (UINT8)(C << 1);
+    }
+  }
+  return (UINT8)((C << 4) | (C >> 4));
+}
+
+STATIC UINTN
+ShPut (UINT8 *Out, UINTN At, UINT8 B)
+{
+  UINT8  E = (B == SH_ESC) ? 0x03 : (B == 0x11) ? 0x04 : (B == 0x13) ? 0x05 : 0xFF;
+  if (E != 0xFF) {
+    Out[At++] = SH_ESC;
+    Out[At++] = E;
+  } else {
+    Out[At++] = B;
+  }
+  return At;
+}
+
+// a packet framed and escaped; Details[] indexed by flag bit
+STATIC UINTN
+ShBuild (UINT8 *Out, UINT8 Seq, UINT16 Flags, CONST UINT8 *Details, CONST UINT8 *Payload, UINT16 Size)
+{
+  UINT8   Raw[SH_TLMAX + 32], D[16];
+  UINTN   n = 0, At = 0, b, i;
+
+  CopyMem (D, Details, 16);
+  if (Size > 0xFF) {
+    Flags |= BIT6;
+    D[6] = (UINT8)(Size >> 8);
+  }
+  if (Flags > 0xFF) {
+    Flags |= BIT7;
+    D[7] = (UINT8)(Flags >> 8);
+  }
+  Raw[n++] = Seq;
+  Raw[n++] = (UINT8)Size;
+  Raw[n++] = (UINT8)Flags;
+  for (b = 0; b < 16; b++) {
+    if (Flags & (1U << b)) {
+      Raw[n++] = D[b];
+    }
+  }
+  CopyMem (Raw + n, Payload, Size);
+  n += Size;
+  Raw[n] = ShCrc8 (Raw + 1, n - 1);
+  n++;
+  Out[At++] = SH_ESC;
+  Out[At++] = 0x00;
+  for (i = 0; i < n; i++) {
+    At = ShPut (Out, At, Raw[i]);
+  }
+  Out[At++] = SH_ESC;
+  Out[At++] = 0x01;
+  return At;
+}
+
+STATIC VOID ShRpcs (CONST UINT8 *P, UINTN N);
+
+STATIC VOID
+ShHandle (CONST UINT8 *Raw, UINTN Len)
+{
+  UINT8   D[16] = { 0 };
+  UINT16  Flags, Size;
+  UINTN   At = 3, b;
+
+  if (Len < 4) {
+    mShBadPkt++;
+    return;
+  }
+  Size = Raw[1];
+  Flags = Raw[2];
+  for (b = 0; b < 16; b++) {
+    if (!(Flags & (1U << b))) {
+      continue;
+    }
+    if (At >= Len) {
+      mShBadPkt++;
+      return;
+    }
+    D[b] = Raw[At++];
+    if (b == 6) {
+      Size |= (UINT16)(D[6] << 8);
+    } else if (b == 7) {
+      Flags |= (UINT16)(D[7] << 8);
+    }
+  }
+  if ((Len - At != (UINTN)Size + 1) || (ShCrc8 (Raw + 1, Len - 2) != Raw[Len - 1])) {
+    if (mShBadPkt++ < 8) {
+      Log (L"shub: a packet refused (%u bytes, size %u)\n", Len, Size);
+    }
+    return;
+  }
+  mShPackets++;
+  if (Flags & BIT2) {                             // RELIABLE_ACK
+    mShRelAcked = D[2];
+    mShRelAckSeen = TRUE;
+  }
+  if (Flags & BIT3) {                             // RELIABLE_NACK
+    mShRelNacked = TRUE;
+  }
+  if (Flags & BIT8) {                             // the transport layer's own: the sync answer
+    if ((Size >= 8) && (Raw[At] == 1)) {
+      mShTxSeq = (UINT8)(Raw[At + 2] + 1);
+      mShTxRel = (UINT8)(Raw[At + 4] + 1);
+      mShRxSeq = Raw[At + 5];
+      mShRxRel = (UINT8)(Raw[At + 6] - 1);
+      mShRxRelAny = TRUE;
+      mShSynced = TRUE;
+      Log (L"shub: sync answered (next seq %u, next reliable %u)\n", mShTxSeq, mShTxRel);
+    }
+    return;
+  }
+  mShRxSeq = Raw[0];
+  if (Flags & BIT1) {                             // RELIABLE
+    UINT8  Rel = D[1];
+    if (mShRxRelAny && (Rel == mShRxRel)) {
+      mShAckWant = TRUE; mShAckFlags = BIT2; mShAckRel = Rel;
+      return;
+    }
+    if (mShRxRelAny && (Rel != (UINT8)(mShRxRel + 1))) {
+      mShAckWant = TRUE; mShAckFlags = BIT3; mShAckRel = mShRxRel;
+      return;
+    }
+    mShRxRel = Rel;
+    mShRxRelAny = TRUE;
+    mShAckWant = TRUE; mShAckFlags = BIT2; mShAckRel = Rel;
+  } else if ((Size > 0) && (++mShUnacked >= 100)) {
+    mShAckWant = TRUE; mShAckFlags = 0; mShAckRel = 0;
+  }
+  if (Size > 0) {
+    ShRpcs (Raw + At, Size);
+  }
+}
+
+STATIC VOID
+ShFeed (CONST UINT8 *P, UINTN N)
+{
+  UINTN  i;
+  UINT8  B;
+  mShBytesIn += (UINT32)N;
+  for (i = 0; i < N; i++) {
+    B = P[i];
+    if (mShEsc) {
+      mShEsc = FALSE;
+      if (B == 0x00) {
+        mShInPkt = TRUE;
+        mShPktLen = 0;
+        continue;
+      }
+      if (B == 0x01) {
+        if (mShInPkt) {
+          mShInPkt = FALSE;
+          ShHandle (mShPkt, mShPktLen);
+        }
+        continue;
+      }
+      B = (B == 0x03) ? SH_ESC : (B == 0x04) ? 0x11 : (B == 0x05) ? 0x13 : 0;
+      if (B == 0) {
+        mShInPkt = FALSE;
+        continue;
+      }
+    } else if (B == SH_ESC) {
+      mShEsc = TRUE;
+      continue;
+    } else if ((B == 0x11) || (B == 0x13)) {
+      continue;
+    }
+    if (!mShInPkt) {
+      mShGarbage++;
+      continue;
+    }
+    if (mShPktLen >= sizeof (mShPkt)) {
+      mShInPkt = FALSE;
+      continue;
+    }
+    mShPkt[mShPktLen++] = B;
+  }
+}
+
+// ---- SSI frames
+STATIC BOOLEAN
+ShSsiRx (VOID)
+{
+  UINT16  Len, Len2;
+  ZeroMem (mShTx, 3);
+  mShTx[0] = 0x50;
+  if (!ShXfer (3)) {
+    return FALSE;
+  }
+  mShStatus = mShRx[0];
+  Len = (UINT16)(mShRx[1] | (mShRx[2] << 8));
+  if (Len == 0) {
+    Len = 254;                                    // read anyway (Samsung's bcm_ssi_rx)
+  }
+  Len = MIN (Len, SH_FRAME - 3);
+  ZeroMem (mShTx, (UINTN)Len + 3);
+  mShTx[0] = 0x50;
+  if (!ShXfer ((UINT32)Len + 3)) {
+    return FALSE;
+  }
+  mShStatus = mShRx[0];
+  Len2 = (UINT16)(mShRx[1] | (mShRx[2] << 8));
+  Len = MIN (Len, Len2);
+  ShLogFrame (L"rx", mShRx, (UINTN)Len + 3);
+  ShFeed (mShRx + 3, Len);
+  return TRUE;
+}
+
+STATIC BOOLEAN
+ShSsiTx (CONST UINT8 *P, UINTN M)
+{
+  UINT8   Pending[SH_FRAME];
+  UINTN   Left = M, t;
+  UINT16  NRead, Taken;
+
+  if (M > SH_FRAME - 8) {
+    return FALSE;
+  }
+  CopyMem (Pending, P, M);
+  for (t = 0; (t < 3) && (Left > 0); t++) {
+    mShTx[0] = 0x58;
+    mShTx[1] = (UINT8)Left;
+    mShTx[2] = (UINT8)(Left >> 8);
+    CopyMem (mShTx + 3, Pending, Left);
+    mShTx[3 + Left] = 0;
+    mShTx[4 + Left] = 0;
+    if (!ShXfer ((UINT32)Left + 5)) {
+      return FALSE;
+    }
+    ShLogFrame (L"tx", mShTx, Left + 5);
+    mShStatus = mShRx[0];
+    NRead = (UINT16)(mShRx[1] | (mShRx[2] << 8));
+    Taken = (UINT16)(mShRx[3 + Left] | (mShRx[4 + Left] << 8));
+    if (NRead > 0) {
+      ShFeed (mShRx + 3, MIN (NRead, Left));
+    }
+    if (Taken >= Left) {
+      return TRUE;
+    }
+    CopyMem (Pending, Pending + Taken, Left - Taken);
+    Left -= Taken;
+  }
+  return Left == 0;
+}
+
+STATIC BOOLEAN
+ShPayAck (VOID)
+{
+  UINT8  D[16] = { 0 }, B[40];
+  UINTN  n;
+  if (!mShAckWant) {
+    return TRUE;
+  }
+  mShAckWant = FALSE;
+  D[0] = mShRxSeq;
+  D[2] = mShAckRel;
+  D[3] = mShAckRel;
+  mShUnacked = 0;
+  n = ShBuild (B, mShTxSeq++, (UINT16)(BIT0 | mShAckFlags), D, NULL, 0);
+  return ShSsiTx (B, n);
+}
+
+// an exchange: MCU_REQ up, 1 ms, what the hub has (HOST_REQ), our bytes, MCU_REQ down
+STATIC BOOLEAN
+ShExchange (CONST UINT8 *P, UINTN N)
+{
+  BOOLEAN  Ok = TRUE;
+  UINTN    At, Chunk, Frames = 0;
+
+  ShOut (SH_GPB0, 5, 1);
+  gBS->Stall (1000);
+  while (Ok && ShPin (SH_GPA1, 7) && (Frames++ < 64)) {
+    Ok = ShSsiRx () && ShPayAck ();
+  }
+  for (At = 0; Ok && (At < N); At += Chunk) {
+    Chunk = MIN (N - At, SH_FRAME - 16);
+    Ok = ShSsiTx (P + At, Chunk) && ShPayAck ();
+    while (Ok && ShPin (SH_GPA1, 7) && (Frames++ < 64)) {
+      Ok = ShSsiRx () && ShPayAck ();
+    }
+  }
+  ShOut (SH_GPB0, 5, 0);
+  return Ok;
+}
+
+// read what the hub has for Ms milliseconds, or until *Done
+STATIC VOID
+ShPump (UINT32 Ms, BOOLEAN *Done)
+{
+  UINT32  i;
+  for (i = 0; i < Ms * 2; i++) {
+    if ((Done != NULL) && *Done) {
+      return;
+    }
+    if (ShPin (SH_GPA1, 7)) {
+      ShExchange (NULL, 0);
+    } else {
+      gBS->Stall (500);
+    }
+  }
+}
+
+STATIC BOOLEAN
+ShSend (UINT16 Flags, CONST UINT8 *Payload, UINT16 Size, BOOLEAN Reliable)
+{
+  STATIC UINT8  S[2 * SH_TLMAX + 64];
+  UINT8         D[16] = { 0 };
+  UINTN         n;
+
+  if (!(Flags & BIT8)) {
+    if (mShUnacked > 0) {
+      Flags |= BIT0;
+      D[0] = mShRxSeq;
+      mShUnacked = 0;
+    }
+    if (Reliable) {
+      Flags |= BIT1;
+      D[1] = mShTxRel;
+    }
+  }
+  n = ShBuild (S, mShTxSeq++, Flags, D, Payload, Size);
+  return ShExchange (S, n);
+}
+
+STATIC BOOLEAN
+ShSendReliable (CONST UINT8 *Payload, UINT16 Size)
+{
+  UINT8   Rel = mShTxRel;
+  UINT32  t, i;
+
+  for (t = 0; t < 10; t++) {
+    mShRelAckSeen = FALSE;
+    mShRelNacked = FALSE;
+    mShTxRel = Rel;
+    if (!ShSend (0, Payload, Size, TRUE)) {
+      continue;
+    }
+    for (i = 0; i < 2500; i++) {                  // 500 ms
+      if (mShRelAckSeen && (mShRelAcked == Rel)) {
+        mShTxRel = (UINT8)(Rel + 1);
+        return TRUE;
+      }
+      if (mShRelNacked) {
+        break;
+      }
+      if (ShPin (SH_GPA1, 7)) {
+        ShExchange (NULL, 0);
+      } else {
+        gBS->Stall (200);
+      }
+    }
+  }
+  mShTxRel = (UINT8)(Rel + 1);
+  return FALSE;
+}
+
+// ---- RPCs
+STATIC UINTN
+ShNum (CONST UINT8 *P, UINTN N, UINT16 *V)
+{
+  if (N < 1) {
+    return 0;
+  }
+  if (P[0] < 0x80) {
+    *V = P[0];
+    return 1;
+  }
+  if (N < 2) {
+    return 0;
+  }
+  *V = (UINT16)(((P[0] & 0x7F) << 8) | P[1]);
+  return 2;
+}
+
+STATIC UINTN
+ShRpcPut (UINT8 *Out, UINT16 Id, CONST UINT8 *Data, UINT16 Len)
+{
+  UINTN  n = 0;
+  if (Id < 0x80) { Out[n++] = (UINT8)Id; } else { Out[n++] = (UINT8)(0x80 | (Id >> 8)); Out[n++] = (UINT8)Id; }
+  if (Len < 0x80) { Out[n++] = (UINT8)Len; } else { Out[n++] = (UINT8)(0x80 | (Len >> 8)); Out[n++] = (UINT8)Len; }
+  CopyMem (Out + n, Data, Len);
+  return n + Len;
+}
+
+STATIC UINT32 Le32 (CONST UINT8 *P) { return (UINT32)P[0] | ((UINT32)P[1] << 8) | ((UINT32)P[2] << 16) | ((UINT32)P[3] << 24); }
+
+STATIC VOID
+ShRpcs (CONST UINT8 *P, UINTN N)
+{
+  UINTN   At = 0, k;
+  UINT16  Id, Len;
+  while (At < N) {
+    if ((k = ShNum (P + At, N - At, &Id)) == 0) return;
+    At += k;
+    if ((k = ShNum (P + At, N - At, &Len)) == 0) return;
+    At += k;
+    if (At + Len > N) return;
+    if ((Id == 0x03) && (Len >= 12)) {           // VERSION: asic, rom, patch level
+      mShVer[0] = Le32 (P + At); mShVer[1] = Le32 (P + At + 4); mShVer[2] = Le32 (P + At + 8);
+      mShVerSeen = TRUE;
+    } else if ((Id == 0x19) || (Id == 0x402)) {   // the hub's log text
+      CHAR8  T[100];
+      UINTN  m = MIN ((UINTN)Len > 2 ? Len - 2 : 0, sizeof (T) - 1);
+      CopyMem (T, P + At + 2, m);
+      T[m] = 0;
+      Log (L"shub: hub log: %a\n", T);
+    } else {
+      Log (L"shub: RPC %x, %u bytes\n", Id, Len);
+    }
+    At += Len;
+  }
+}
+
+STATIC BOOLEAN
+ShVersion (CONST CHAR16 *Who)
+{
+  STATIC CONST UINT8  Req[2] = { 0x00, 0x00 };
+  UINT32              t;
+  mShVerSeen = FALSE;
+  for (t = 0; t < 5; t++) {
+    if (!ShSendReliable (Req, 2)) {
+      Log (L"shub: %s: the version request not acknowledged (try %u)\n", Who, t + 1);
+    }
+    ShPump (250, &mShVerSeen);
+    if (mShVerSeen) {
+      Log (L"shub: %s: ASIC %08x, ROM %08x, patch level %08x\n", Who, mShVer[0], mShVer[1], mShVer[2]);
+      return TRUE;
+    }
+  }
+  Log (L"shub: %s: no version\n", Who);
+  return FALSE;
+}
+
+STATIC BOOLEAN
+ShSync (CONST CHAR16 *Who)
+{
+  UINT8   Burst[36];
+  UINT32  a, s;
+  SetMem (Burst, sizeof (Burst), 0x80);
+  mShSynced = FALSE;
+  for (a = 0; a < 5; a++) {
+    ShExchange (Burst, sizeof (Burst));           // the autobaud burst
+    ShPump (100, NULL);
+    for (s = 1; s <= 6; s++) {
+      UINT8  Req[2] = { 0, (UINT8)s };            // "sequence request", attempt s
+      ShSend (BIT8 | BIT9, Req, 2, FALSE);
+      ShPump (100, &mShSynced);
+      if (mShSynced) {
+        return TRUE;
+      }
+    }
+    Log (L"shub: %s: no sync answer (try %u; %u bytes read, %u packets, %u refused, %u garbage; status %02x, HOST_REQ %u, MCU_RESP %u)\n",
+         Who, a + 1, mShBytesIn, mShPackets, mShBadPkt, mShGarbage, mShStatus, ShPin (SH_GPA1, 7), ShPin (SH_GPM19, 0));
+  }
+  return FALSE;
+}
+
+STATIC
+VOID
+ShubTest (
+  IN CONST CHAR8  *Mode,
+  IN BOOLEAN      Ipc
+  )
+{
+  UINT8               Ldo = 0;
+  UINTN               Step = AsciiStrStr (Mode, "shub1") ? 1 : AsciiStrStr (Mode, "shub2") ? 2 : AsciiStrStr (Mode, "shub3") ? 3 : 4;
+  EFI_FILE_PROTOCOL   *Fw = NULL;
+  UINT8               *Patch = NULL;
+  UINTN               Size = 0, At, Sent = 0, Records = 0;
+
+  Log (L"--- sensor hub test (step %u) ---\n", Step);
+  if (!MapIo (SH_SPI, 0x1000, L"SPI14") || !MapIo (SH_USI_MODE & ~0xFFFULL, 0x1000, L"USI14 mode") ||
+      !MapIo (SH_CMU_PERIC0, 0x4000, L"CMU_PERIC0") || !MapIo (SH_CMU_TOP, 0x4000, L"CMU_TOP") ||
+      !MapIo (SH_PERIC0_PIN, 0x1000, L"PERIC0 pinctrl") || !MapIo (SH_PERIC1_PIN, 0x1000, L"PERIC1 pinctrl") ||
+      !MapIo (SH_ALIVE_PIN, 0x1000, L"ALIVE pinctrl") || !MapIo (SH_CMGP_PIN, 0x1000, L"CMGP pinctrl"))
+  {
+    return;
+  }
+  // 1. what is on
+  if (Ipc) {
+    mPmicChannel = S2MPS19_SPEEDY;
+    PmicRead (S2MPS19_PMIC, 0x5A, &Ldo);
+  }
+  Log (L"shub: 1: LDO21M (vdd_mcu_1p8) CTRL %02x; CMU_TOP PERIC0_IP gate %08x; USI14 mux %08x div %08x gates %08x %08x %08x qch %08x; USI mode %x\n",
+       Ldo, R32 (SH_CMU_TOP + 0x20D0), R32 (SH_CMU_PERIC0 + 0x690), R32 (SH_CMU_PERIC0 + 0x1820), R32 (SH_CMU_PERIC0 + 0x20D8),
+       R32 (SH_CMU_PERIC0 + 0x2084), R32 (SH_CMU_PERIC0 + 0x20A4), R32 (SH_CMU_PERIC0 + 0x3058), R32 (SH_USI_MODE));
+  Log (L"shub: 1: pins: gpp3 CON %08x; NSTDBY gpp6-3 %u, MCU_REQ gpb0-5 %u, MCU_RESP gpm19-0 %u, HOST_REQ gpa1-7 %u, AP_SLEEP gpa0-5 %u\n",
+       R32 (SH_GPP3), ShPin (SH_GPP6, 3), ShPin (SH_GPB0, 5), ShPin (SH_GPM19, 0), ShPin (SH_GPA1, 7), ShPin (SH_GPA0, 5));
+  if ((R32 (SH_CMU_TOP + 0x20D0) & BIT20) && !(R32 (SH_CMU_TOP + 0x20D0) & BIT21)) {
+    Log (L"shub: 1: PERIC0's IP clock is gated: stopping\n");
+    return;
+  }
+  if (Step < 2) {
+    return;
+  }
+  // 2. power (LDO21M 1.8 V: voltage code 0x2C, enable 7:6) and the SPI, the hub out of standby
+  if (!Ipc || ((Ldo & 0x3F) != 0x2C)) {
+    Log (L"shub: 2: LDO21M's voltage code %02x is not 1.8 V's 0x2C (or no ACPM): stopping\n", Ldo & 0x3F);
+    return;
+  }
+  if ((Ldo & 0xC0) != 0xC0) {
+    PmicWrite (S2MPS19_PMIC, 0x5A, (UINT8)(Ldo | 0xC0));
+    PmicRead (S2MPS19_PMIC, 0x5A, &Ldo);
+  }
+  Log (L"shub: 2: LDO21M now %02x\n", Ldo);
+  gBS->Stall (20000);
+  ShSpiSetup ();
+  ShPull (SH_GPM19, 0, 0);
+  GpioFunc (SH_GPM19, 0, 0);                      // MCU_RESP input
+  ShOut (SH_GPB0, 5, 0);                          // MCU_REQ low
+  ShPull (SH_GPA1, 7, 1);
+  GpioFunc (SH_GPA1, 7, 0);                       // HOST_REQ input, pull-down
+  ShOut (SH_GPA0, 5, 1);                          // AP_SLEEP high: the AP runs
+  ShOut (SH_GPP6, 3, 0);                          // NSTDBY low 20 ms, then high: the chip starts in its ROM
+  gBS->Stall (20000);
+  ShOut (SH_GPP6, 3, 1);
+  gBS->Stall (50000);
+  Log (L"shub: 2: SPI up (USI14 div %08x, USI mode %x); HOST_REQ %u, MCU_RESP %u\n", R32 (SH_CMU_PERIC0 + 0x1820), R32 (SH_USI_MODE),
+       ShPin (SH_GPA1, 7), ShPin (SH_GPM19, 0));
+  ShOut (SH_GPB0, 5, 1);
+  gBS->Stall (1000);
+  ShSsiRx ();
+  ShOut (SH_GPB0, 5, 0);
+  Log (L"shub: 2: the first read: status %02x, %u bytes, SPI errors %u\n", mShStatus, mShBytesIn, mShSpiErr);
+  if (Step < 3) {
+    goto Off;
+  }
+  // 3. the ROM: autobaud, sync, version
+  if (!ShSync (L"3") || !ShVersion (L"3 (ROM)")) {
+    goto Off;
+  }
+  if (Step < 4) {
+    goto Off;
+  }
+  // 4. the patch: \r8s-shub.bin, records [0xF1][u16 n][u32 address][data], each one WRITE_MEM (0x05), reliable
+  if ((mRoot == NULL) || EFI_ERROR (mRoot->Open (mRoot, &Fw, L"\\r8s-shub.bin", EFI_FILE_MODE_READ, 0))) {
+    Log (L"shub: 4: no \\r8s-shub.bin on the ESP (Probe-Wifi.ps1 copies D:\\woa\\fw-sensors\\bcm_sensorhub_a1.bin)\n");
+    goto Off;
+  }
+  Size = 512 * 1024;
+  Patch = AllocatePool (Size);
+  if (Patch == NULL) {
+    Fw->Close (Fw);
+    goto Off;
+  }
+  Fw->Read (Fw, &Size, Patch);
+  Fw->Close (Fw);
+  Log (L"shub: 4: the patch: %u bytes\n", Size);
+  for (At = 0; At + 3 <= Size; ) {
+    UINT16  N = (UINT16)(Patch[At + 1] | (Patch[At + 2] << 8));
+    UINT8   Pay[SH_TLMAX], Body[6 + 1024];
+    UINTN   k;
+    if ((Patch[At] != 0xF1) || (N < 4) || (N - 4 > 1024) || (At + 3 + N > Size)) {
+      Log (L"shub: 4: an odd record at %u (type %02x, %u bytes): stopping\n", At, Patch[At], N);
+      goto Off;
+    }
+    CopyMem (Body, Patch + At + 3, 4);            // address
+    Body[4] = (UINT8)(N - 4);
+    Body[5] = (UINT8)((N - 4) >> 8);
+    CopyMem (Body + 6, Patch + At + 7, N - 4);
+    k = ShRpcPut (Pay, 0x05, Body, (UINT16)(6 + N - 4));
+    Records++;
+    if (!ShSendReliable (Pay, (UINT16)k)) {
+      Log (L"shub: 4: write %u (%08x, %u bytes) not acknowledged: stopping\n", Records, Le32 (Patch + At + 3), N - 4);
+      goto Off;
+    }
+    Sent++;
+    At += 3 + N;
+  }
+  Log (L"shub: 4: all %u writes sent; starting it at %08x\n", Sent, SH_PATCH_ENTRY);
+  {
+    UINT8  Entry[4] = { (UINT8)SH_PATCH_ENTRY, (UINT8)(SH_PATCH_ENTRY >> 8), (UINT8)(SH_PATCH_ENTRY >> 16), (UINT8)(SH_PATCH_ENTRY >> 24) };
+    UINT8  Pay[16];
+    UINTN  k = ShRpcPut (Pay, 0x2E, Entry, 4);
+    ShSend (0, Pay, (UINT16)k, FALSE);
+  }
+  gBS->Stall (40000);
+  mShTxSeq = mShTxRel = mShRxSeq = mShRxRel = 0;
+  mShRxRelAny = FALSE;
+  mShInPkt = mShEsc = FALSE;
+  if (ShSync (L"4 (patch)")) {
+    ShVersion (L"4 (patch)");
+  }
+  ShPump (500, NULL);                             // what the hub's firmware says first (its log)
+
+Off:
+  Log (L"shub: done: %u bytes read, %u packets, %u refused, %u garbage, SPI errors %u; the hub back in standby\n",
+       mShBytesIn, mShPackets, mShBadPkt, mShGarbage, mShSpiErr);
+  ShOut (SH_GPP6, 3, 0);
+  ShOut (SH_GPB0, 5, 0);
+  if (Patch != NULL) {
+    FreePool (Patch);
+  }
+}
+
 STATIC
 VOID
 SndTest (
@@ -3576,6 +4339,10 @@ R8sProbeMain (
 
   if (AsciiStrStr (Mode, "sndtest") != NULL) {
     SndTest (Ipc);
+    goto Done;
+  }
+  if (AsciiStrStr (Mode, "shubtest") != NULL) {
+    ShubTest (Mode, Ipc);
     goto Done;
   }
   if (AsciiStrStr (Mode, "camtest") != NULL) {

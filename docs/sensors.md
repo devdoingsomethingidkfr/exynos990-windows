@@ -1,6 +1,6 @@
 # Sensors (accelerometer, gyroscope, magnetometer, light/proximity)
 
-Status: **researched, not started.**
+Status: **UEFI test written (steps 1-4), not tested.** `.\Probe-Wifi.ps1 -Mode shubtest -Reboot` (`-ShubStep 1..3` to stop earlier).
 
 ## Where they are
 
