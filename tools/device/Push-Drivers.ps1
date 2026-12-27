@@ -15,7 +15,7 @@ $cmd = @'
 @echo off
 rem r8s-woa: install (update) the r8s drivers in this Windows. Run as Administrator.
 cd /d "%~dp0"
-for %%c in (r8s\drivers\*.cer) do (
+for /r "r8s\drivers" %%c in (*.cer) do (
   certutil -f -addstore Root "%%c" >nul
   certutil -f -addstore TrustedPublisher "%%c" >nul
 )

@@ -8,10 +8,13 @@ if not exist S:\EFI (
   mountvol S: /S
   set MOUNTED=1
 )
+rem keep this script itself up to date (the task runs the copy in C:\r8s)
+if exist S:\autodrv.cmd fc /b S:\autodrv.cmd "%~f0" >nul || copy /y S:\autodrv.cmd C:\r8s\autodrv.cmd >nul
 if not exist S:\r8s\NEWDRIVERS goto done
 set L=S:\r8s-autodrv.txt
 echo === r8s-autodrv %date% %time% === > %L%
-for %%c in (S:\r8s\drivers\*.cer) do (
+rem every driver run signs with its own certificate: trust all of them (one in each driver folder)
+for /r S:\r8s\drivers %%c in (*.cer) do (
   certutil -f -addstore Root "%%c" >nul
   certutil -f -addstore TrustedPublisher "%%c" >nul
 )

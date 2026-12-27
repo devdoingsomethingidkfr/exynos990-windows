@@ -74,6 +74,9 @@ jobs:
             }
           }
           Export-Certificate -Cert $cert -FilePath out\drivers\r8s-woa-test.cer | Out-Null
+          # Every run signs with a new certificate: each driver folder carries its own copy, so a folder copied on its
+          # own into D:\woa\drivers still installs (drv.cmd / autodrv.cmd trust every .cer they find).
+          Get-ChildItem out\drivers -Directory | ForEach-Object { Copy-Item out\drivers\r8s-woa-test.cer (Join-Path $_.FullName "r8s-woa-test.cer") }
           Get-ChildItem -Recurse out -File | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName).Hash.ToLower(), $_.FullName.Substring((Resolve-Path out).Path.Length + 1) } | Tee-Object out\drivers\SHA256SUMS
 
       - name: Build r8sdisk.exe (ARM64 console tool for the WinPE test)
