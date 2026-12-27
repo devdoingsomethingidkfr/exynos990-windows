@@ -9,7 +9,9 @@
 #>
 param(
     [string]$Missing = "r8sufs.inf_arm64_30d107e3b84ea9cb",
-    [string]$From    = "r8sufs.inf_arm64_cf9082e002db4287"
+    [string]$From    = "r8sufs.inf_arm64_cf9082e002db4287",
+    [switch]$RemoveHiberfile    # ntfs-3g falls back to read-only while Windows' hibernation/fast-startup file
+                                # says the volume is in use: this deletes hiberfil.sys (Windows makes a new one)
 )
 . "$PSScriptRoot\Common.ps1"
 
@@ -19,8 +21,7 @@ $repo = "/tmp/w/Windows/System32/DriverStore/FileRepository"
 
 $m = Invoke-PhoneShell ("umount /tmp/w 2>/dev/null; mkdir -p /tmp/w; " +
     "if mount -t ntfs3 -o rw /dev/block/by-name/win /tmp/w 2>/tmp/r8s_mnt; then echo ntfs3-rw; " +
-    "elif [ -x /system/bin/mount.ntfs ] && /system/bin/mount.ntfs -o rw /dev/block/by-name/win /tmp/w 2>>/tmp/r8s_mnt; then echo ntfs-3g-rw; " +
-    "elif [ -x /system/bin/mount.ntfs ] && /system/bin/mount.ntfs -o rw,force /dev/block/by-name/win /tmp/w 2>>/tmp/r8s_mnt; then echo ntfs-3g-rw-force; " +
+    "elif [ -x /system/bin/mount.ntfs ] && /system/bin/mount.ntfs -o rw$(if ($RemoveHiberfile) { ',remove_hiberfile' }) /dev/block/by-name/win /tmp/w 2>>/tmp/r8s_mnt; then echo ntfs-3g-rw; " +
     "else echo none; cat /tmp/r8s_mnt; fi")
 Write-Host "mount: $m"
 if ($m -match '^none') { throw "TWRP can't mount the Windows partition for writing: $m" }
@@ -34,7 +35,12 @@ try {
     # a folder left empty by an earlier try is fine; one with files in it is not
     $left = Invoke-PhoneShell "ls -A '$repo/$Missing' 2>/dev/null | wc -l"
     if ($state -match 'target-exists' -and $left.Trim() -ne "0") { throw "$Missing exists and has files: nothing changed (tell Claude)" }
-    Write-Host ("mounted as: " + (Invoke-PhoneShell "grep ' /tmp/w ' /proc/mounts"))
+    $mounted = Invoke-PhoneShell "grep ' /tmp/w ' /proc/mounts"
+    Write-Host "mounted as: $mounted"
+    if ($mounted -match ' ro,') {
+        Write-Host ("ntfs-3g said:`n" + (Invoke-PhoneShell "cat /tmp/r8s_mnt"))
+        throw "the Windows partition opened read-only: nothing changed (see what ntfs-3g said above)"
+    }
 
     $r = Invoke-PhoneShell ("mkdir -p '$repo/$Missing' 2>&1 && cp '$repo/$From/r8sufs.sys' '$repo/$From/r8sufs.inf' " +
         "'$repo/$From/r8sufs.cat' '$repo/$Missing/' 2>&1 && sync && echo copied || echo FAILED")
