@@ -42,15 +42,16 @@ try {
     foreach ($f in $Folders) {
         $name = ($f -split '\.inf_')[0]
         # the newest folder of the same driver that has its .sys
-        $src = Invoke-PhoneShell ("cd '$repo'; [ -e '$f/$name.sys' ] && echo PRESENT && exit; " +
+        $src = Invoke-PhoneShell ("cd '$repo'; [ -s '$f/$name.sys' ] && echo PRESENT && exit; " +
             "ls -td $name.inf_arm64_* 2>/dev/null | while read d; do [ -s `"`$d/$name.sys`" ] && [ `"`$d`" != '$f' ] && echo `$d && break; done")
         $src = $src.Trim()
         if ($src -eq "PRESENT") { Write-Host ("   {0,-10} ok, its folder is there" -f $name); continue }
         if (-not $src) { Write-Warning "   $name : missing and no other copy to take"; $bad++; continue }
         if ($DryRun) { Write-Host ("   {0,-10} MISSING -> would copy {1}" -f $name, $src); continue }
-        $r = Invoke-PhoneShell ("cd '$repo'; mkdir -p '$f' 2>&1 && cp -p '$src'/* '$f/' 2>&1 && sync && " +
-            "[ `"`$(md5sum < '$src/$name.sys')`" = `"`$(md5sum < '$f/$name.sys')`" ] && echo copied || echo FAILED")
-        Write-Host ("   {0,-10} MISSING -> copied from {1}: {2}" -f $name, $src, $r.Trim())
+        $r = Invoke-PhoneShell ("cd '$repo'; mkdir -p '$f' 2>&1; for x in '$src'/*; do cp `"`$x`" '$f/' 2>&1; done; sync; " +
+            "ls -la '$f' 2>&1; if cmp '$src/$name.sys' '$f/$name.sys' 2>&1; then echo copied; else echo FAILED; fi")
+        Write-Host ("   {0,-10} MISSING -> copied from {1}:" -f $name, $src)
+        Write-Host $r
         if ($r -notmatch 'copied') { $bad++ }
     }
 } finally {
