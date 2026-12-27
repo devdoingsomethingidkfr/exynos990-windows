@@ -2315,6 +2315,46 @@ CfWait (UINTN Reg, UINT32 Mask, UINT32 Want, UINTN Us)
   return (R32 (Reg) & Mask) == Want;
 }
 
+// S2MPS22 (sub PMIC, ACPM channel 1) LDO5S CTRL 0x2E = 0xCC and LDO6S CTRL 0x2F = 0xEC (s2mps22-regulator.h: LDO5S group 3,
+// 700 mV + 12.5 mV x 12 = 850 mV; LDO6S group 2, 700 mV + 25 mV x 44 = 1800 mV). Only those exact values are written.
+STATIC
+BOOLEAN
+CamMipiRails (
+  VOID
+  )
+{
+  STATIC CONST UINT8  Reg[2] = { 0x2E, 0x2F }, Want[2] = { 0xCC, 0xEC };
+  STATIC CONST CHAR16 *CONST  Name[2] = { L"LDO5S VDD_MIPI_CSI_0P85_AP", L"LDO6S VDD_MIPI_CSI_1P8_AP" };
+  UINT8               V, N;
+  UINTN               i;
+  BOOLEAN             Ok = TRUE;
+
+  mPmicChannel = 1;
+  for (i = 0; i < 2; i++) {
+    V = 0;
+    if (EFI_ERROR (PmicRead (1, Reg[i], &V))) {
+      Log (L"  %s: no PMIC answer\n", Name[i]);
+      Ok = FALSE;
+      continue;
+    }
+    N = V;
+    if (V != Want[i]) {
+      PmicWrite (1, Reg[i], Want[i]);
+      gBS->Stall (2000);
+      PmicRead (1, Reg[i], &N);
+    }
+    Log (L"  %s: CTRL %02x -> %02x\n", Name[i], V, N);
+    if (N != Want[i]) {
+      Ok = FALSE;
+    }
+  }
+  mPmicChannel = S2MPS19_SPEEDY;
+  if (Ok) {
+    gBS->Stall (1000);
+  }
+  return Ok;
+}
+
 STATIC VOID
 CamFrame2ld (
   IN UINT8  Addr
@@ -2338,6 +2378,10 @@ CamFrame2ld (
     }
   }
 
+  // what StopDma puts back, saved before anything can jump there
+  Mux = R32 (CF_CMU_TOP + 0x104C);
+  Div = R32 (CF_CMU_TOP + 0x1848);
+
   // 1. The CSIS power domain (PMU 0x1D80/0x1D84) and its D-TZPC (exynos9830.dts pd-csis need_smc).
   if (!(R32 (CF_PMU + 0x1D84) & 1)) {
     W32 (CF_PMU + 0x1D80, R32 (CF_PMU + 0x1D80) | 1);
@@ -2348,6 +2392,7 @@ CamFrame2ld (
     Log (L"  CSIS domain does not power on: stop\n");
     return;
   }
+  Qch = R32 (CF_CMU_CSIS + 0x3060);
   Log (L"  CSIS D-TZPC SMC answers %lx\n", R8sSmc (0x82000410ULL, 1, 0x17010204ULL, 2));
   for (i = 0; i < 4; i++) {
     Log (L"  CMU_CSIS gate %x = %08x\n", 0x20E4 + 4 * i, R32 (CF_CMU_CSIS + 0x20E4 + 4 * i));
@@ -2405,6 +2450,13 @@ CamFrame2ld (
 
   // 5. The receiver: the CSIS bus clock (TOP 0x104C = 1, 0x1848 = 0: else overflow), CSIS0's Q-channel, CSIS0 reset,
   //    the C-PHY for 3 trios at settle 7, CSIS0 for VC0 RAW10 2016x1512 with LRTE EPD_EN (bit 31 at +0x600).
+  // The MIPI receiver PHYs' own rails (exynos990-r8s_camera.dtsi mipi_phy_csis*: ldo0 VDD_MIPI_CSI_0P85_AP = S2MPS22
+  // LDO5S, ldo1 VDD_MIPI_CSI_1P8_AP = LDO6S). Unpowered, the first PHY read is a synchronous external abort (run 2).
+  // Jesvi-iOS's read-only check found them already on at 0xCC and 0xEC (enable 7:6 = 11; 0.85 V and 1.8 V).
+  if (!CamMipiRails ()) {
+    Log (L"  MIPI PHY rails not on: stop before touching the PHY\n");
+    goto StopDma;
+  }
   Log (L"  rx 1: CSIS bus clock (TOP 104C %08x 1848 %08x)\n", R32 (CF_CMU_TOP + 0x104C), R32 (CF_CMU_TOP + 0x1848));
   Mux = R32 (CF_CMU_TOP + 0x104C);
   Div = R32 (CF_CMU_TOP + 0x1848);
