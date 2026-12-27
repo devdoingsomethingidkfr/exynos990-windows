@@ -8,8 +8,6 @@ if not exist S:\EFI (
   mountvol S: /S
   set MOUNTED=1
 )
-rem keep this script itself up to date (the task runs the copy in C:\r8s)
-if exist S:\autodrv.cmd fc /b S:\autodrv.cmd "%~f0" >nul || copy /y S:\autodrv.cmd C:\r8s\autodrv.cmd >nul
 if not exist S:\r8s\NEWDRIVERS goto done
 set L=S:\r8s-autodrv.txt
 echo === r8s-autodrv %date% %time% === > %L%
@@ -28,9 +26,9 @@ if "%RC%"=="3010" set REBOOT=1
 findstr /i /c:"reboot is needed" %L% >nul && set REBOOT=1
 if "%REBOOT%"=="1" (
   echo restarting: pnputil needs a restart >> %L%
-  if "%MOUNTED%"=="1" mountvol S: /D
   shutdown /r /t 20 /c "r8s-woa: new drivers installed, restarting in 20 seconds"
-  goto :eof
+  goto done
 )
 :done
-if "%MOUNTED%"=="1" mountvol S: /D
+rem the last line: refresh this script's copy in C:\r8s (the one the task runs) from the esp, unmount, end
+(if exist S:\autodrv.cmd copy /y S:\autodrv.cmd C:\r8s\autodrv.cmd >nul) & (if "%MOUNTED%"=="1" mountvol S: /D) & exit /b 0
