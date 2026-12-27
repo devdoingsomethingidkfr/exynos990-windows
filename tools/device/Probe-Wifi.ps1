@@ -38,6 +38,7 @@ param(
     [switch]$NoGpu,     # with -Mode boot: switch the GPU off so Windows doesn't load r8sgpu (rescue)
     [switch]$Perf,      # with -Mode boot: memory 2028 MHz, A55 1456, A76 1794, GPU 572 every boot (Jesvi-iOS's values, docs/gpu.md)
     [switch]$PerfM5,    # with -Perf: also the M5 big cores at 1586 MHz (asked last)
+    [switch]$NoLog,     # with -Mode boot: hide the log device so r8slog.sys does not load (rescue when it stops Windows)
     [switch]$PerfMax,   # with -Perf: Jesvi-iOS's frame clocks for the big cores, A76 2106 and M5 1898 MHz
     [ValidateRange(0, 900)][int]$GpuMhz = 0,  # with -Mode boot: ask ACPM for this GPU clock every boot (0: leave the bootloader's 260 MHz)
     [ValidateSet("0", "1", "2", "3", "nomclk", "vset", "slow", "keep", "scan")][string[]]$CamOpts = @(),  # camtest variants (docs/camera.md)
@@ -121,6 +122,7 @@ try {
     $text = if ($Mode -eq "boot") { if ($NoGpu) { "wifi boot nogpu" } elseif ($Gpu -or $GpuOpts) { "wifi boot gpu" } else { "wifi boot" } } else { $Mode }
     foreach ($o in $GpuOpts) { $text += " gpu$o" }
     if ($GpuMhz -gt 0 -and -not $NoGpu) { $text += " gpuclk=$GpuMhz" }
+    if ($NoLog -and $Mode -eq "boot") { $text += " nolog" }
     if ($Perf -and $Mode -eq "boot") { $text += $(if ($PerfMax) { " perfmax" } elseif ($PerfM5) { " perfm5" } else { " perf" }) }
     foreach ($o in $CamOpts) { $text += " cam$o" }
     [IO.File]::WriteAllText($cfgLocal, $text, [Text.Encoding]::ASCII)

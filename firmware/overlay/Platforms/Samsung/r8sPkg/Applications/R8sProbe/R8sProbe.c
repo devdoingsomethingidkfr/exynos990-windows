@@ -2634,6 +2634,15 @@ R8sProbeMain (
       goto Done;
     }
   }
+  if (mBootMode) {
+    // "nolog" (Probe-Wifi.ps1 -NoLog): the DSDT hides WLOG (r8slog.sys) while the region's last word is "NLOG".
+    // Written every boot, so it goes away again without the word.
+    if (MapIo (0xFDF0F000, 0x1000, L"Windows Log flag")) {
+      MmioWrite32 (0xFDF0FFFC, (AsciiStrStr (Mode, "nolog") != NULL) ? 0x474F4C4E : 0);
+      WriteBackDataCacheRange ((VOID *)(UINTN)0xFDF0FFC0, 64);
+      Log (L"WLOG (r8slog.sys): %a\n", (AsciiStrStr (Mode, "nolog") != NULL) ? "hidden from Windows (nolog)" : "shown");
+    }
+  }
   if (mBootMode && Ipc) {
     Log (L"--- clocks for Windows ---\n");
     ClockSetup (Mode);

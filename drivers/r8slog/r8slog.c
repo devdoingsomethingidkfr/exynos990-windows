@@ -471,12 +471,29 @@ FixProcessorFeatures(void)
     }
     if (gFeatCores < 2)
         return;
-    for (i = 0; i < ARRAYSIZE(Map); i++) {
-        ULONG64 reg = Map[i].Isar ? gIsar1Min : gIsar0Min;
-        if (Field(reg, Map[i].Shift) < Map[i].Min && SharedUserData->ProcessorFeatures[Map[i].Pf]) {
-            SharedUserData->ProcessorFeatures[Map[i].Pf] = FALSE;
-            gFeatCleared |= 1u << (Map[i].Pf - 30);
+    {
+        /* KI_USER_SHARED_DATA is read-only in the kernel on Windows 11 (a write there was PAGE_FAULT_IN_NONPAGED_AREA
+         * at every start, 2026-12-27): the page is written through a mapping of its own, as the kernel does
+         * (MmWriteableSharedUserData). The programs' view (0x7FFE0000) is the same page. */
+        PMDL               mdl = IoAllocateMdl((PVOID)KI_USER_SHARED_DATA, PAGE_SIZE, FALSE, FALSE, NULL);
+        KUSER_SHARED_DATA *w = NULL;
+
+        if (mdl == NULL)
+            return;
+        MmBuildMdlForNonPagedPool(mdl);
+        w = (KUSER_SHARED_DATA *)MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached, NULL, FALSE,
+                                                              NormalPagePriority | MdlMappingNoExecute);
+        if (w != NULL) {
+            for (i = 0; i < ARRAYSIZE(Map); i++) {
+                ULONG64 reg = Map[i].Isar ? gIsar1Min : gIsar0Min;
+                if (Field(reg, Map[i].Shift) < Map[i].Min && SharedUserData->ProcessorFeatures[Map[i].Pf]) {
+                    w->ProcessorFeatures[Map[i].Pf] = FALSE;
+                    gFeatCleared |= 1u << (Map[i].Pf - 30);
+                }
+            }
+            MmUnmapLockedPages(w, mdl);
         }
+        IoFreeMdl(mdl);
     }
 }
 

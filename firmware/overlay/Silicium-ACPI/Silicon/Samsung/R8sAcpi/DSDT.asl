@@ -100,7 +100,15 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "SAMSUN", "S5E9830 ", 4)
             Name (_HID, "RWOA0002")
             Name (_UID, 0)
 
-            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+            // Hidden when R8sProbe wrote "NLOG" in the region's last word (Probe-Wifi.ps1 -NoLog): a rescue when
+            // r8slog.sys itself stops Windows (2026-12-27). r8slog's 5 copies end before that word.
+            OperationRegion (WLFL, SystemMemory, 0xFDF0FFFC, 4)
+            Field (WLFL, DWordAcc, NoLock, Preserve) { WLOF, 32 }
+            Method (_STA, 0, NotSerialized)
+            {
+                If (LEqual (WLOF, 0x474F4C4E)) { Return (0x00) }
+                Return (0x0F)
+            }
 
             Name (_CRS, ResourceTemplate ()
             {
