@@ -2405,21 +2405,26 @@ CamFrame2ld (
 
   // 5. The receiver: the CSIS bus clock (TOP 0x104C = 1, 0x1848 = 0: else overflow), CSIS0's Q-channel, CSIS0 reset,
   //    the C-PHY for 3 trios at settle 7, CSIS0 for VC0 RAW10 2016x1512 with LRTE EPD_EN (bit 31 at +0x600).
+  Log (L"  rx 1: CSIS bus clock (TOP 104C %08x 1848 %08x)\n", R32 (CF_CMU_TOP + 0x104C), R32 (CF_CMU_TOP + 0x1848));
   Mux = R32 (CF_CMU_TOP + 0x104C);
   Div = R32 (CF_CMU_TOP + 0x1848);
   W32 (CF_CMU_TOP + 0x104C, (Mux & ~3U) | 1);
   CfWait (CF_CMU_TOP + 0x104C, BIT16, 0, 1000);
   W32 (CF_CMU_TOP + 0x1848, Div & ~15U);
   CfWait (CF_CMU_TOP + 0x1848, BIT16, 0, 1000);
+  Log (L"  rx 2: CSIS0 Q-channel (CMU_CSIS 3060 %08x), PMU 730 %08x\n", R32 (CF_CMU_CSIS + 0x3060), R32 (CF_PMU + 0x730));
   Qch = R32 (CF_CMU_CSIS + 0x3060);
   W32 (CF_CMU_CSIS + 0x3060, (Qch & ~7U) | 1);
   if (!(R32 (CF_PMU + 0x0730) & 1)) {
     W32 (CF_PMU + 0x0730, R32 (CF_PMU + 0x0730) | 1);
   }
+  Log (L"  rx 3: CSIS0 registers\n");
   Csi4 = R32 (CF_CSIS0 + 4); Csi8 = R32 (CF_CSIS0 + 8); Csi704 = R32 (CF_CSIS0 + 0x704);
   Csi600 = R32 (CF_CSIS0 + 0x600); Csi690 = R32 (CF_CSIS0 + 0x690); Sys = R32 (CF_SYSREG);
+  Log (L"  rx 4: CSIS0 %08x %08x %08x, sysreg %08x: reset\n", Csi4, Csi8, Csi704, Sys);
   W32 (CF_CSIS0 + 4, Csi4 | BIT1);
   CfWait (CF_CSIS0 + 4, BIT1, 0, 100);
+  Log (L"  rx 5: C-PHY (PHY 1400 %08x, bias 1000 %08x)\n", R32 (CF_PHY + 0x100), R32 (CF_BIAS));
   W32 (CF_SYSREG, Sys & ~1U);
   for (k = 0; k < 3; k++) {
     W32 (CF_PHY + 0x100 + 0x100 * k, 0);
@@ -2442,6 +2447,7 @@ CamFrame2ld (
   }
   gBS->Stall (200);
   W32 (CF_SYSREG, Sys | 1);
+  Log (L"  rx 6: CSIS0 for VC0 RAW10\n");
   W32 (CF_CSIS0 + 4, (Csi4 & ~((7U << 13) | (3U << 10) | (3U << 8) | 3U)) | BIT21 | (3U << 10) | (2U << 8));
   W32 (CF_CSIS0 + 8, Csi8 | BIT4);
   W32 (CF_CSIS0 + 0x704, (Csi704 & ~0x1FU) | (0xFU << 1));
@@ -2456,6 +2462,7 @@ CamFrame2ld (
   W32 (CF_CSIS0 + 4, R32 (CF_CSIS0 + 4) | 1);
   gBS->Stall (2000);
   Fc0 = R32 (CF_CSIS0 + 0x500);
+  Log (L"  rx 7: receiver on (CSIS0 4 %08x, frames %x): stream on\n", R32 (CF_CSIS0 + 4), Fc0);
 
   // 6. Stream on with Jesvi's test exposure (16384 lines, gain 0x80, frame 22564 lines), then wait for the frame.
   CamW16 (Addr, 0xFCFC, 0x4000);
