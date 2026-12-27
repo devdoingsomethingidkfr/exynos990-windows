@@ -2354,7 +2354,8 @@ CamMipiRails (
 // a capture where one lane/trio delivered nothing (2 of every 6 bytes 0 on the rear, run 3) is thrown away, and the
 // exposure is corrected from the previous capture's brightness (a simple auto-exposure).
 // Rear: Jesvi-iOS's S20 recipe (CSIS0, C-PHY 3 trios, WDMA2, mux 0x1702041C = 0), which the r8s DT matches.
-// Front: the r8s DT's is_sensor1 (CSIS1, D-PHY 4 lanes, WDMA1 0x170C2000, mux 0x17020418 = 1) with Jesvi-iOS's
+// Front: the r8s DT's is_sensor1 (CSIS1, D-PHY 4 lanes) on WDMA2 (mux 0x1702041C = 1: run 7's clean frame; the DT's
+// WDMA1 gave DMA FIFO full in run 6 and is only the fallback), lines 4080 bytes apart, with Jesvi-iOS's
 // front receiver recipe (cam_s20_dphy_3j1_config, CSIS1 PHY 0x170D2B00, ISPPRE sysreg bit 3), and Samsung's IMX616
 // mode H (3264x2448 30 fps, 2054 Mbps; skew delay 2 for 2000-3000 Mbps per __set_phy_cfg_0503_0000_dcphy()).
 //
@@ -2377,8 +2378,8 @@ STATIC CONST CAM_FRAME  mCfRear = {
   22400, 16384, 64, 256
 };
 STATIC CONST CAM_FRAME  mCfFront = {
-  L"IMX616 (front)", L"\\r8s-cam1.raw", 0x17040000, 0x170D2B00, 0x170C2000, 0x17020418, 1, 0x3064, BIT3,
-  FALSE, 4, (2U << 13) | (2U << 10) | (3U << 8), 3264, 2448, 4096, { 10, 10, 9, 11, 10 }, 2,
+  L"IMX616 (front)", L"\\r8s-cam1.raw", 0x17040000, 0x170D2B00, 0x170C3000, 0x1702041C, 1, 0x3064, BIT3,
+  FALSE, 4, (2U << 13) | (2U << 10) | (3U << 8), 3264, 2448, 4080, { 10, 10, 9, 11, 10 }, 2,
   2490, 2400, 64, 256
 };
 
@@ -2701,8 +2702,8 @@ CamFrame (
     // The front alternates WDMA2 (proven by the rear; mux 0x1702041C = 1 takes CSIS1) and its DT's WDMA1:
     // run 6 got a DMA FIFO-full error (DMA_ERROR, Samsung: CSIS_ERR_DMA_DMAFIFO_FULL) on WDMA1.
     G = *F;
-    if (!F->Cphy && ((t % 2) == 0)) {
-      G.Vc = 0x170C3000; G.Route = 0x1702041C; G.RouteVal = 1;
+    if (!F->Cphy && ((t % 2) == 1)) {                 // the DT's WDMA1 as the fallback (run 6: FIFO full there)
+      G.Vc = 0x170C2000; G.Route = 0x17020418; G.RouteVal = 1;
     }
     if (Stuck & (1U << ((G.Vc >> 12) & 7))) {
       Log (L"  try %d: WDMA at %lx did not stop earlier: skipped\n", t + 1, G.Vc);
