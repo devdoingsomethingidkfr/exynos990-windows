@@ -38,6 +38,7 @@ try {
     Invoke-PhoneShell "[ -d /tmp/esp/r8s/drivers ] || mv /tmp/esp/r8s/$(Split-Path $Drivers -Leaf) /tmp/esp/r8s/drivers; true" | Out-Null
     Invoke-Adb push $tmp /tmp/esp/r8s-install-drivers.cmd | Out-Null
     Invoke-Adb push $tmp /tmp/esp/drv.cmd | Out-Null                        # short name: S:\drv.cmd
+    Invoke-PhoneShell "date > /tmp/esp/r8s/NEWDRIVERS" | Out-Null             # for the startup task (S:\autodrv-setup.cmd)
     foreach ($v in "A", "B") {                                  # patched Wi-Fi driver (Patch-Wifi.ps1)
         $pd = Join-Path $script:DefaultDataDir "wifi-patched\$v"
         if (-not (Test-Path (Join-Path $pd "qcwlan6800sc81.sys"))) { continue }
@@ -70,4 +71,5 @@ try {
     Invoke-PhoneShell "sync; umount /tmp/esp" | Out-Null
     Remove-Item $tmp -ErrorAction SilentlyContinue
 }
-Write-Host "`nDone. In Windows, Administrator command prompt:  mountvol S: /S   then   S:\drv.cmd" -ForegroundColor Green
+Write-Host "`nDone. With the startup task (S:\autodrv-setup.cmd, once): just boot Windows, it installs them." -ForegroundColor Green
+Write-Host "Without it: Administrator command prompt in Windows,  mountvol S: /S   then   S:\drv.cmd" -ForegroundColor Green
