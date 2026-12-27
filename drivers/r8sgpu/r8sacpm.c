@@ -11,8 +11,8 @@
  *   DVFS channel 0: FREQ_REQ 0 / FREQ_GET 1, cmd = { domain, kHz, type } (Jesvi-iOS redwood_exynos_acpm.c
  *        set_rate); domains MIF 0, CL0 2, CL1 3, CL2 4, G3D 10.
  * Policy (Jesvi-iOS's domains[] table: the step at 90 C to the "safe" clocks, back 10 C lower): the hottest
- * zone at 90 C or more puts G3D 455 MHz, CL1 1482, CL0 1053 and CL2 1196 (each only if it runs above that);
- * below 80 C the clocks found at start come back. Every 10 s the temperatures and clocks go to the
+ * zone at 90 C or more puts G3D 455 MHz, CL1 1482, CL0 1053; below 80 C -Perf's clocks come back. Without -Perf
+ * (GPU PLL under 500 MHz) it only reads. Every 10 s the temperatures and clocks go to the
  * registry (T_Big, T_Mid, T_Little, T_G3d, Clk*Khz, ThermalSteps, AcpmErrors).
  * GPL-2.0 (this driver).
  */
@@ -121,21 +121,17 @@ static LONG ReadTemp(ULONG Zone)
     return (t < -40 || t > 150) ? MINLONG : t;
 }
 
-static ULONG FreqGet(ULONG Domain)
-{
-    ULONG c[4] = { Domain, 0, 1, 0 };
-    return AcpmSend(&gDvfs, c) ? c[1] : 0;
-}
-
 static void FreqReq(ULONG Domain, ULONG Khz)
 {
     ULONG c[4] = { Domain, Khz, 0, 0 };
     (void)AcpmSend(&gDvfs, c);
 }
 
-static const struct { ULONG Domain; PCWSTR Name; ULONG Safe; } kDom[] = {
-    { 0, L"ClkMifKhz", 0 }, { 2, L"ClkCl0Khz", 1053000 }, { 3, L"ClkCl1Khz", 1482000 },
-    { 4, L"ClkCl2Khz", 1196000 }, { 10, L"ClkG3dKhz", 455000 },
+/* Perf: what Probe-Wifi -Perf sets (R8sProbe ClockSetup); Safe: Jesvi-iOS's hot step. CL2 (M5) is left alone:
+ * the driver cannot tell whether -PerfM5 raised it. */
+static const struct { ULONG Domain; PCWSTR Name; ULONG Safe; ULONG Perf; } kDom[] = {
+    { 2, L"ClkCl0Khz", 1053000, 1456000 }, { 3, L"ClkCl1Khz", 1482000, 1794000 },
+    { 10, L"ClkG3dKhz", 455000, 572000 },
 };
 
 static KSTART_ROUTINE ThermalThread;
@@ -148,10 +144,12 @@ static VOID ThermalThread(PVOID Ctx)
     LARGE_INTEGER second;
     second.QuadPart = -10000000;
 
-    for (ULONG d = 0; d < ARRAYSIZE(kDom); d++) {
-        start[d] = FreqGet(kDom[d].Domain);
-        MwLog(A, kDom[d].Name, start[d]);
-    }
+    /* ACPM does not answer FREQ_GET here (it reads 0; Jesvi-iOS saw the same, run 20). The clocks to come
+     * back to are -Perf's when the GPU's PLL says the UEFI set them (572 MHz or more), else no step is taken. */
+    BOOLEAN perf = MwGpuClkHzNow(A) >= 500000000u;
+    for (ULONG d = 0; d < ARRAYSIZE(kDom); d++)
+        start[d] = perf ? kDom[d].Perf : 0;
+    MwLog(A, L"ThermalPerf", perf);
     while (KeWaitForSingleObject(&gStop, Executive, KernelMode, FALSE, &second) == STATUS_TIMEOUT) {
         LONG t[4], worst = MINLONG;
         for (ULONG z = 0; z < 4; z++) {
@@ -178,8 +176,7 @@ static VOID ThermalThread(PVOID Ctx)
         if (++tick % 10 == 0) {
             for (ULONG z = 0; z < 4; z++)
                 MwLog(A, names[z], (ULONG)t[z]);
-            for (ULONG d = 0; d < ARRAYSIZE(kDom); d++)
-                MwLog(A, kDom[d].Name, FreqGet(kDom[d].Domain));
+            MwLog(A, L"ClkG3dHzNow", MwGpuClkHzNow(A));
             MwLog(A, L"ThermalHot", hot);
             MwLog(A, L"AcpmErrors", errors);
         }

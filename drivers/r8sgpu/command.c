@@ -1326,6 +1326,7 @@ static BOOLEAN VsyncExArm(MW_ADAPTER *A)
     A->VsyncBase = (LONGLONG)KeQueryInterruptTime();
     A->VsyncN = 0;
     A->VsyncTeFired = 0;
+    A->VsyncTeWatch = FALSE;
     InterlockedExchange64(&A->VsyncArmed, p);
     InterlockedIncrement(&A->VsyncRearms);
     MwLog(A, L"VsyncPeriod100ns", (ULONG)p);
@@ -1351,16 +1352,17 @@ static void VsyncExCancel(MW_ADAPTER *A)
     }
 }
 
-/* r8s: vsync on the panel's real frame starts (Jesvi-iOS reads the same DECON counters, its
- * fb_irq the interrupt behind them). DECON_F FRAME_COUNT (+0x2A0) steps when a frame starts on a
- * TE; a flip's base, written before, is latched then (ScanSetBase). The timer is aimed 2 ms before
- * the next frame should start and then looks every 250 us; the first change at least
- * period - 2 ms after the last vsync is the vsync. No change by period + 4 ms (panel off, or the
- * counter does not move): a vsync anyway, as the plain timer, counted in VsyncTeMiss. */
+/* r8s: vsync on the panel's real frame starts. DECON_F FRAME_COUNT (+0x2A0) steps when a frame starts on a TE;
+ * a flip's base, written before, is latched then (ScanSetBase). The panel runs at ~118 Hz as S-Boot leaves it
+ * (UEFI log "DPU: panel refresh: 118 frames/s", 2026-12-27). After a vsync the timer comes back 2 ms before the
+ * next is due and only then takes the counter as the baseline (VsyncTeWatch); it looks every 250 us and the next
+ * step is the vsync. The first version compared with the counter of the last vsync: at 118 Hz it had always
+ * moved, so every vsync fired at period - 2 ms, 14.7 ms, never on a frame start (log 20261227-102446: 66 vsyncs/s
+ * against Windows' 60, polls = hits). No step 10 ms after it was due (panel off): a vsync anyway (VsyncTeMiss). */
 #define VSYNC_TE_FRAME_COUNT    0x2A0u
 #define VSYNC_TE_EARLY          20000LL     /* 2 ms, in 100 ns */
 #define VSYNC_TE_POLL           2500LL      /* 250 us */
-#define VSYNC_TE_LATE           40000LL     /* 4 ms */
+#define VSYNC_TE_LATE           100000LL    /* 10 ms: more than one ~118 Hz frame */
 static void VsyncTeTick(MW_ADAPTER *A)
 {
     LONGLONG p = A->VsyncArmed, now = (LONGLONG)KeQueryInterruptTime(), next;
@@ -1369,23 +1371,22 @@ static void VsyncTeTick(MW_ADAPTER *A)
     EXT_SET_PARAMETERS sp;
 
     A->VsyncTePolls++;
-    if (A->VsyncTeFired == 0) {
-        /* first tick: take the counter as it is, wait for its next step */
-        A->VsyncTeFired = now - p + VSYNC_TE_EARLY;
+    if (A->VsyncTeFired == 0)
+        A->VsyncTeFired = now - p + VSYNC_TE_EARLY;     /* first tick: watch from now */
+    if (!A->VsyncTeWatch) {
+        A->VsyncTeWatch = TRUE;                         /* the window opens: baseline */
         A->VsyncTeLast = fc;
-    }
-    if (fc != A->VsyncTeLast) {
-        A->VsyncTeLast = fc;
-        if (now - A->VsyncTeFired >= p - VSYNC_TE_EARLY) {
-            fire = TRUE;
-            A->VsyncTeHits++;
-        }
+    } else if (fc != A->VsyncTeLast) {
+        fire = TRUE;
+        A->VsyncTeHits++;
     } else if (now - A->VsyncTeFired >= p + VSYNC_TE_LATE) {
         fire = TRUE;
         A->VsyncTeMiss++;
     }
     if (fire) {
         A->VsyncTeFired = now;
+        A->VsyncTeWatch = FALSE;
+        A->VsyncTeLast = fc;
         VsyncDpc(NULL, A, NULL, NULL);
         next = p - VSYNC_TE_EARLY;
     } else {
