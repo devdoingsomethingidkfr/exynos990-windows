@@ -103,6 +103,7 @@ STATIC CHAR8      mLog[8192];
 STATIC UINT32     mMask = R8S_PARK_MASK;
 STATIC BOOLEAN    mRealMpidr;               // "real" in r8s-cores.cfg: MADT MPIDRs = what the cores read
 STATIC BOOLEAN    mNoKpatch;                // "nokpatch" in r8s-cores.cfg: no in-memory kernel patch
+STATIC BOOLEAN    mNoEff;                   // "noeff" in r8s-cores.cfg: leave the GICC efficiency classes at 0
 STATIC UINT64     mBootIds[ID_COUNT];
 
 STATIC CONST CHAR8  *mIdNames[ID_COUNT] = {
@@ -308,6 +309,7 @@ ReadCoresConfig (
   Once       = (AsciiStrStr (Buf, "once") != NULL);
   mRealMpidr = (AsciiStrStr (Buf, "real") != NULL);
   mNoKpatch  = (AsciiStrStr (Buf, "nokpatch") != NULL);
+  mNoEff     = (AsciiStrStr (Buf, "noeff") != NULL);
   if (Mask != 0) {
     mMask = Mask & 0xFFFE;
   }
@@ -428,6 +430,23 @@ ParkSecondaries (
     }
 
     Offset += Sub[1];
+  }
+
+  //
+  // Processor Power Efficiency Class (GICC offset 76, ACPI 6.0): the 990's GICCs 0-3 are the Cortex-A55s, 4-5 the
+  // A76s, 6-7 the Mongoose M5s. All at 0, Windows sees eight equal cores and puts the desktop compositor (dwm.exe)
+  // on an A55 as readily as on a big core; with classes it keeps foreground work on the big ones. "noeff" in
+  // r8s-cores.cfg leaves them at 0.
+  //
+  if ((GiccCount == 8) && !mNoEff) {
+    STATIC CONST UINT8  Class[8] = { 0, 0, 0, 0, 1, 1, 2, 2 };
+    for (Index = 0; Index < GiccCount; Index++) {
+      if (Gicc[Index][1] >= 77) {
+        Gicc[Index][76] = Class[Index];
+      }
+      ParkLog ("GICC %u: MPIDR 0x%lx, efficiency class %u\n", (UINT32)Index,
+        ReadUnaligned64 ((UINT64 *)(Gicc[Index] + GICC_MPIDR)), (UINT32)Gicc[Index][76]);
+    }
   }
 
   //
