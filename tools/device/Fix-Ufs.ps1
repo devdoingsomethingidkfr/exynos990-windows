@@ -19,7 +19,8 @@ $repo = "/tmp/w/Windows/System32/DriverStore/FileRepository"
 
 $m = Invoke-PhoneShell ("umount /tmp/w 2>/dev/null; mkdir -p /tmp/w; " +
     "if mount -t ntfs3 -o rw /dev/block/by-name/win /tmp/w 2>/tmp/r8s_mnt; then echo ntfs3-rw; " +
-    "elif mount -t ntfs3 -o rw,force /dev/block/by-name/win /tmp/w 2>>/tmp/r8s_mnt; then echo ntfs3-rw-force; " +
+    "elif [ -x /system/bin/mount.ntfs ] && /system/bin/mount.ntfs -o rw /dev/block/by-name/win /tmp/w 2>>/tmp/r8s_mnt; then echo ntfs-3g-rw; " +
+    "elif [ -x /system/bin/mount.ntfs ] && /system/bin/mount.ntfs -o rw,force /dev/block/by-name/win /tmp/w 2>>/tmp/r8s_mnt; then echo ntfs-3g-rw-force; " +
     "else echo none; cat /tmp/r8s_mnt; fi")
 Write-Host "mount: $m"
 if ($m -match '^none') { throw "TWRP can't mount the Windows partition for writing: $m" }
@@ -41,7 +42,7 @@ try {
 }
 
 # Check it again on a fresh read-only mount: same bytes as the source.
-$v = Invoke-PhoneShell ("mount -t ntfs3 -o ro /dev/block/by-name/win /tmp/w 2>/dev/null || mount -t ntfs -o ro /dev/block/by-name/win /tmp/w; " +
+$v = Invoke-PhoneShell ("mount -t ntfs3 -o ro /dev/block/by-name/win /tmp/w 2>/dev/null || /system/bin/mount.ntfs -o ro /dev/block/by-name/win /tmp/w 2>/dev/null || mount -t ntfs -o ro /dev/block/by-name/win /tmp/w; " +
     "cd '$repo'; md5sum '$From/r8sufs.sys' '$Missing/r8sufs.sys' '$From/r8sufs.cat' '$Missing/r8sufs.cat' '$From/r8sufs.inf' '$Missing/r8sufs.inf' 2>&1; " +
     "cd /; umount /tmp/w")
 Write-Host $v
