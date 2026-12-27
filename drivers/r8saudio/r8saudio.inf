@@ -55,6 +55,20 @@ HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
 ; DMA position follows ABOX exactly.
 HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x0
 
+[R8SAUDIO.I.WaveMicArray1]
+AddReg = R8SAUDIO.I.WaveMicArray1.AddReg
+[R8SAUDIO.I.WaveMicArray1.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%R8SAUDIO.WaveMicArray1.szPname%
+
+[R8SAUDIO.I.TopologyMicArray1]
+AddReg = R8SAUDIO.I.TopologyMicArray1.AddReg
+[R8SAUDIO.I.TopologyMicArray1.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%R8SAUDIO.TopologyMicArray1.szPname%
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x0
+
 [R8SAUDIO_SA.NT]
 Include   = ks.inf, wdmaudio.inf
 Needs     = KS.Registration, WDMAUDIO.Registration
@@ -67,6 +81,11 @@ AddInterface = %KSCATEGORY_RENDER%,   %KSNAME_WaveSpeaker%,     R8SAUDIO.I.WaveS
 AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_WaveSpeaker%,     R8SAUDIO.I.WaveSpeaker
 AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_TopologySpeaker%, R8SAUDIO.I.TopologySpeaker
 AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_TopologySpeaker%, R8SAUDIO.I.TopologySpeaker
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_WaveMicArray1%,     R8SAUDIO.I.WaveMicArray1
+AddInterface = %KSCATEGORY_CAPTURE%,  %KSNAME_WaveMicArray1%,     R8SAUDIO.I.WaveMicArray1
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_WaveMicArray1%,     R8SAUDIO.I.WaveMicArray1
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_TopologyMicArray1%, R8SAUDIO.I.TopologyMicArray1
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_TopologyMicArray1%, R8SAUDIO.I.TopologyMicArray1
 
 [R8SAUDIO_SA.NT.Services]
 AddService = r8saudio, 0x00000002, R8SAUDIO_Service_Inst
@@ -88,6 +107,9 @@ HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GRGWGX;;;BA)(A;;GRGWGX;;;WD)(A;;GRGWGX;;;RC)"
 [Strings]
 KSNAME_WaveSpeaker     = "WaveSpeaker"
 KSNAME_TopologySpeaker = "TopologySpeaker"
+KSNAME_WaveMicArray1     = "WaveMicArray1"
+KSNAME_TopologyMicArray1 = "TopologyMicArray1"
+KSCATEGORY_CAPTURE     = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
 Proxy.CLSID            = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
 KSCATEGORY_AUDIO       = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
 KSCATEGORY_RENDER      = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
@@ -103,3 +125,5 @@ R8SAUDIO.DeviceDesc           = "Galaxy S20 FE speakers (ABOX, CS35L41)"
 R8SAUDIO.SvcDesc              = "Galaxy S20 FE speakers"
 R8SAUDIO.WaveSpeaker.szPname     = "Speakers"
 R8SAUDIO.TopologySpeaker.szPname = "Speakers"
+R8SAUDIO.WaveMicArray1.szPname     = "Microphone"
+R8SAUDIO.TopologyMicArray1.szPname = "Microphone"

@@ -761,7 +761,9 @@ Return Value:
     //
     // Install wave+topology filters for capture devices
     //
-    // r8saudio: not installed (the sample's capture endpoint is a tone generator; the microphone comes later)
+    // r8saudio: the built-in microphone (VTS DMIC1 -> ABOX WDMA4, r8shw.cpp R8sMic*).
+    ntStatus = InstallAllCaptureFilters(DeviceObject, Irp, pAdapterCommon);
+    IF_FAILED_JUMP(ntStatus, Exit);
 
 Exit:
 
