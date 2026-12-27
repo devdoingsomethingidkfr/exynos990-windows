@@ -1203,6 +1203,19 @@ NTSTATUS CMiniportWaveRTStream::SetState
             R8sHwStop();
         }
     }
+    else
+    {
+        // r8saudio: the built-in microphone (VTS DMIC1 -> ABOX WDMA4) follows the capture pin's state.
+        if (State_ == KSSTATE_RUN && m_KsState != KSSTATE_RUN)
+        {
+            m_bHwRunning = R8sMicStart();
+        }
+        else if (State_ != KSSTATE_RUN && m_bHwRunning)
+        {
+            m_bHwRunning = FALSE;
+            R8sMicStop();
+        }
+    }
 
     switch (State_)
     {
@@ -1452,7 +1465,14 @@ ByteDisplacement - # of bytes to process.
     {
         ULONG runWrite = min(ByteDisplacement, m_ulDmaBufferSize - bufferOffset);
         
-        m_ToneGenerator.GenerateSine(m_pDmaBuffer + bufferOffset, runWrite);
+        if (m_bHwRunning && R8sMicRunning())
+        {
+            R8sMicFill(m_pDmaBuffer + bufferOffset, runWrite);      // r8saudio: the real microphone
+        }
+        else
+        {
+            m_ToneGenerator.GenerateSine(m_pDmaBuffer + bufferOffset, runWrite);
+        }
            	
         bufferOffset = (bufferOffset + runWrite) % m_ulDmaBufferSize;
         ByteDisplacement -= runWrite;

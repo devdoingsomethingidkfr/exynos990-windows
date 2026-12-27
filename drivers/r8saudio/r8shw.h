@@ -12,3 +12,10 @@ ULONG    R8sHwPosition(_In_ ULONG Bytes);   /* where the DMA reads, bytes into t
 BOOLEAN  R8sHwReady(VOID);
 VOID     R8sHwSetVolume(_In_ LONG Volume);   /* Windows' endpoint volume, 1/65536 dB (-96..0 dB) */
 VOID     R8sHwSetMute(_In_ BOOLEAN Mute);
+
+/* the built-in microphone (needs the UEFI's micpower): started and stopped with the capture pin */
+VOID     R8sMicInit(_In_opt_ PDEVICE_OBJECT Pdo);
+BOOLEAN  R8sMicStart(VOID);
+VOID     R8sMicStop(VOID);
+BOOLEAN  R8sMicRunning(VOID);
+VOID     R8sMicFill(_Out_writes_bytes_(Bytes) PUCHAR Dst, _In_ ULONG Bytes);   /* 48 kHz stereo 32-bit PCM */

@@ -748,6 +748,7 @@ Return Value:
 
         PcGetPhysicalDeviceObject(DeviceObject, &pdo);
         ntStatus = R8sHwInit(pdo);
+        R8sMicInit(pdo);                // r8saudio: the built-in microphone (capture endpoint)
         IF_FAILED_JUMP(ntStatus, Exit);
     }
 

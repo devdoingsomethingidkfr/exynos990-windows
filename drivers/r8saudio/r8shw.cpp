@@ -333,7 +333,7 @@ NTSTATUS R8sHwInit(_In_opt_ PDEVICE_OBJECT Pdo)
     ExInitializeFastMutex(&gLock);
     gPmu = Map(PMU_PHYS, 0x4000);
     gCmu = Map(CMU_PHYS, 0x4000);
-    gAbox = Map(ABOX_PHYS, 0x3000);
+    gAbox = Map(ABOX_PHYS, 0x5000);     /* to the capture side: WDMA4 0x3400, ASRC 0x4000 */
     gMmu = Map(MMU_PHYS, 0x9000);
     gPeric0 = Map(PERIC0_PHYS, 0x1000);
     gPeric1 = Map(PERIC1_PHYS, 0x1000);
@@ -498,5 +498,243 @@ VOID R8sHwSetMute(_In_ BOOLEAN Mute)
     if (Mute != gMute) {
         gMute = Mute;
         ApplyVolume();
+    }
+}
+
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * The built-in microphone: Jesvi-iOS's S20 path (redwood_exynos_sound.c: mic.slif, mic.cap, exynos_mic_start_path;
+ * docs/devices/x1slte/audio.md), which the S20 FE shares: DMIC1 -> VTS's DMIC_AUD0 (0x15350000) -> its serial LIF
+ * (0x15340000) -> ABOX UAIF6 -> NSRC4 -> WDMA4. The UEFI's "micpower" (Probe-Wifi.ps1 -Mic) has powered the VTS
+ * domain (its SMC), its bridges and clocks and set the DMIC pins; with VTS off nothing here touches it (a VTS access
+ * with its domain off hangs the bus). Jesvi's finding: all three DMIC converters must run, even with one microphone,
+ * or the serial LIF delivers zeros. The hardware gives 8 channels of right-aligned signed 24 bits at 48 kHz; Windows
+ * gets channel 0 (the main microphone) on both channels as 32-bit PCM.
+ */
+#define VTS_SYS_PHYS     0x15511000ULL
+#define VTS_DMIC_PHYS    0x15350000ULL         /* DMIC_AUD0; AUD1 +0x10000, AUD2 +0x20000 */
+#define VTS_SLIF_PHYS    0x15340000ULL
+#define GPP4_MICBIAS     1                      /* gpp4-1: MICBIAS1 (main_micbias_1p8); 2 and 3 are the amps' I2C */
+#define MIC_WDMA         0x3400
+#define MIC_UAIF6_0      0x0560
+#define MIC_UAIF6_1      0x0564
+#define MIC_ROUTE1       0x0044
+#define MIC_QCH_DIS      0x0038
+#define MIC_BUF_BYTES    0x40000                 /* 256 KB: 8192 frames of 8 x 32 bits, 170 ms */
+#define MIC_FRAMES       (MIC_BUF_BYTES / 32)
+
+static const struct { USHORT Off; ULONG Val; } gMicAbox[] = {     /* Samsung's capture run, as Jesvi applies it */
+    { 0x0304, 0x00000000 }, { 0x0310, 0x00032170 },
+    { 0x0328, 0x02000000 }, { 0x032c, 0x02000200 }, { 0x0330, 0x02000400 }, { 0x0334, 0x02000600 },
+    { 0x0338, 0x00800800 }, { 0x034c, 0x02c00a00 }, { 0x0350, 0x01a00cc0 }, { 0x0354, 0x01a00e60 },
+    { 0x0358, 0x01901000 },
+    { 0x4000, 0x9bb000bc }, { 0x4010, 0x00010000 }, { 0x4014, 0x00000ccc }, { 0x4018, 0x00010000 },
+    { 0x401c, 0x00000ccc },
+};
+
+static volatile UCHAR *gVtsSys, *gDmic[3], *gSlif;
+static volatile ULONG *gMicBuf;
+static PHYSICAL_ADDRESS gMicBufPa;
+static BOOLEAN gMicRunning;
+static ULONG gMicSaved[ARRAYSIZE(gMicAbox)], gMicSavedRoute, gMicSavedQch, gMicSavedU0, gMicSavedU1, gMicSavedMux, gMicSavedDiv;
+static ULONG gMicRd;                            /* the next ring frame Windows gets */
+static LONG gMicLast;                           /* the last sample given (repeated on an underrun) */
+static UCHAR gMicPart[8];                       /* a frame cut between two reads */
+static ULONG gMicPartAt = 8;
+static ULONG gMicUnderruns, gMicSkips;
+static PDEVICE_OBJECT gMicPdo;
+
+static VOID MicDiv(volatile UCHAR *b, ULONG Off, ULONG Ratio)
+{
+    Wr(b, Off, (Rd(b, Off) & ~0x1FFUL) | Ratio);
+    for (ULONG i = 0; i < 100 && (Rd(b, Off) & (1UL << 16)); i++) {
+        KeStallExecutionProcessor(10);
+    }
+}
+
+static VOID MicOpen(volatile UCHAR *b, ULONG Off)
+{
+    ULONG was = Rd(b, Off);
+    if (Off >= 0x3000) {
+        Wr(b, Off, (was & ~1UL) | 2UL);
+    } else if (Off >= 0x2000) {
+        Wr(b, Off, (was & (1UL << 20)) ? (was | (1UL << 21)) : (was & ~(1UL << 28)));
+    }
+}
+
+/* the WDMA's position: ABOX 3.0.1's period index (bits 27:20) and byte count (19:0), in frames */
+static ULONG MicPos(VOID)
+{
+    ULONG st = Rd(gAbox, MIC_WDMA + 0x30);
+    ULONG bytes = ((st >> 20) & 0xFF) * (MIC_BUF_BYTES / 2) + (st & 0xFFFFF);
+    return (bytes % MIC_BUF_BYTES) / 32;
+}
+
+VOID R8sMicInit(_In_opt_ PDEVICE_OBJECT Pdo)
+{
+    PHYSICAL_ADDRESS lo = { 0 }, hi, skip = { 0 };
+    hi.QuadPart = 0xFFFFFFFF;
+    gMicPdo = Pdo;
+    gVtsSys = Map(VTS_SYS_PHYS, 0x1000);
+    for (ULONG i = 0; i < 3; i++) {
+        gDmic[i] = Map(VTS_DMIC_PHYS + 0x10000ULL * i, 0x1000);
+    }
+    gSlif = Map(VTS_SLIF_PHYS, 0x1000);
+    gMicBuf = (volatile ULONG *)MmAllocateContiguousMemorySpecifyCache(MIC_BUF_BYTES, lo, hi, skip, MmWriteCombined);
+    if (gMicBuf != NULL) {
+        gMicBufPa = MmGetPhysicalAddress((PVOID)gMicBuf);
+    }
+    SetReg(Pdo, L"MicVtsStatus", gPmu ? Rd(gPmu, 0x2D04) : 0xFFFFFFFF);
+}
+
+BOOLEAN R8sMicRunning(VOID) { return gMicRunning; }
+
+BOOLEAN R8sMicStart(VOID)
+{
+    ULONG i;
+
+    if (gMicRunning) {
+        return TRUE;
+    }
+    /* ABOX up (the speakers' init) and the VTS domain on (the UEFI's micpower), else nothing is touched */
+    if (!gReady || gVtsSys == NULL || gSlif == NULL || gMicBuf == NULL || gDmic[0] == NULL || gDmic[1] == NULL ||
+        gDmic[2] == NULL || !(Rd(gPmu, 0x2D04) & 1) || KeGetCurrentIrql() > APC_LEVEL) {
+        SetReg(gMicPdo, L"MicStart", 0);
+        return FALSE;
+    }
+    ExAcquireFastMutex(&gLock);
+    for (i = 0; i < ARRAYSIZE(gMicAbox); i++) {
+        gMicSaved[i] = Rd(gAbox, gMicAbox[i].Off);
+    }
+    gMicSavedRoute = Rd(gAbox, MIC_ROUTE1);
+    gMicSavedQch = Rd(gAbox, MIC_QCH_DIS);
+    gMicSavedU0 = Rd(gAbox, MIC_UAIF6_0);
+    gMicSavedU1 = Rd(gAbox, MIC_UAIF6_1);
+    gMicSavedMux = Rd(gCmu, 0x1024);
+    gMicSavedDiv = Rd(gCmu, 0x1844);
+    /* MICBIAS1: gpp4-1 output high (only that pin: the amplifiers' I2C is on 2 and 3, under the same lock) */
+    Wr(gPeric0, GPP4 + 4, Rd(gPeric0, GPP4 + 4) | (1UL << GPP4_MICBIAS));
+    Wr(gPeric0, GPP4, (Rd(gPeric0, GPP4) & ~(0xFUL << (GPP4_MICBIAS * 4))) | (1UL << (GPP4_MICBIAS * 4)));
+    /* mic.slif: VTS's DMIC_IF for DMIC_AUD0..2, UAIF6's bit clock from the serial LIF, the pads, the converters */
+    Wr(gVtsSys, 0x00, Rd(gVtsSys, 0x00) | 0x1C0);
+    Wr(gCmu, 0x1024, 1);                        /* MUX_CLK_AUD_UAIF6: AUDIO_LIF_BCLKI */
+    Wr(gCmu, 0x1844, 0);
+    Wr(gVtsSys, 0x10, 7);                       /* SEL_PAD_AUD */
+    Wr(gVtsSys, 0x14, 0x38);                    /* SEL_DIV2_CLK */
+    for (i = 0; i < 3; i++) {
+        Wr(gDmic[i], 0x04, 0x8C63004CUL);
+        Wr(gDmic[i], 0x08, 0x1717);
+        Wr(gDmic[i], 0x10, 0x85);
+        Wr(gDmic[i], 0x00, 0xA0030000UL);
+    }
+    Wr(gSlif, 0x104, 0x2017);                   /* CONFIG_MASTER */
+    Wr(gSlif, 0x108, 0x2017);                   /* CONFIG_SLAVE */
+    Wr(gSlif, 0x110, 0xFFFFFFFFUL);             /* SAMPLE_PCNT */
+    Wr(gSlif, 0x114, 7);                        /* INPUT_EN: all three converters */
+    for (i = 0; i < 4; i++) {
+        Wr(gSlif, 0x118 + 4 * i, 0x800000);     /* VOL_SET */
+        Wr(gSlif, 0x128 + 4 * i, 1);            /* VOL_CHANGE */
+    }
+    Wr(gSlif, 0x138, 0x76543210UL);             /* CHANNEL_MAP */
+    Wr(gSlif, 0x100, 0x101);                    /* CTRL: both interfaces */
+    Wr(gSlif, 0x10C, 0x11);                     /* CONFIG_DONE */
+    Wr(gSlif, 0x300, 0);                        /* no AHB dump */
+    /* mic.cap: UAIF6's clocks, the capture register set, NSRC4 from UAIF6, WDMA4 into our ring */
+    MicOpen(gCmu, 0x2038);
+    MicOpen(gCmu, 0x3038);
+    Wr(gAbox, MIC_QCH_DIS, Rd(gAbox, MIC_QCH_DIS) | (1UL << (2 + 6)));
+    Wr(gAbox, MIC_WDMA, Rd(gAbox, MIC_WDMA) & ~1UL);
+    Wr(gAbox, MIC_UAIF6_0, Rd(gAbox, MIC_UAIF6_0) & ~2UL);
+    for (i = 0; i < ARRAYSIZE(gMicAbox); i++) {
+        Wr(gAbox, gMicAbox[i].Off, gMicAbox[i].Val);
+    }
+    Wr(gAbox, MIC_ROUTE1, (Rd(gAbox, MIC_ROUTE1) & ~(0x1FUL << 20)) | (14UL << 20));
+    Wr(gAbox, MIC_UAIF6_1, 0x175D75D7UL);
+    RtlZeroMemory((PVOID)gMicBuf, MIC_BUF_BYTES);
+    KeMemoryBarrier();
+    Wr(gAbox, MIC_WDMA + 0x08, gMicBufPa.LowPart);                   /* BUF_STR */
+    Wr(gAbox, MIC_WDMA + 0x0C, gMicBufPa.LowPart + MIC_BUF_BYTES);   /* BUF_END */
+    Wr(gAbox, MIC_WDMA + 0x10, MIC_BUF_BYTES / 2);                   /* BUF_OFFSET */
+    Wr(gAbox, MIC_WDMA + 0x14, gMicBufPa.LowPart);                   /* STR_POINT */
+    Wr(gAbox, MIC_WDMA + 0x18, 0x00800000);                          /* VOL_FACTOR */
+    Wr(gAbox, MIC_WDMA + 0x1C, 0x00010000);                          /* VOL_CHANGE */
+    Wr(gAbox, MIC_WDMA + 0x24, 0x00000002);                          /* BIT_CTRL0 */
+    Wr(gAbox, MIC_WDMA, 0x00201720);                                 /* 24 bits, 8 channels, buffer update */
+    Wr(gAbox, MIC_UAIF6_0, 0x01880012UL);                            /* UAIF6 slave, DSP_A, 8 x 24 bits, receiver on */
+    Wr(gAbox, MIC_WDMA, 0x00201721);
+    ExReleaseFastMutex(&gLock);
+    SleepMs(20);                                /* the converters' power-up and filters settle */
+    gMicRd = MicPos();
+    gMicLast = 0;
+    gMicPartAt = 8;
+    gMicUnderruns = gMicSkips = 0;
+    gMicRunning = TRUE;
+    SetReg(gMicPdo, L"MicStart", 1);
+    SetReg(gMicPdo, L"MicWdmaStatus", Rd(gAbox, MIC_WDMA + 0x30));
+    return TRUE;
+}
+
+VOID R8sMicStop(VOID)
+{
+    ULONG i;
+
+    if (!gMicRunning || KeGetCurrentIrql() > APC_LEVEL) {
+        return;
+    }
+    gMicRunning = FALSE;
+    ExAcquireFastMutex(&gLock);
+    Wr(gAbox, MIC_WDMA, Rd(gAbox, MIC_WDMA) & ~1UL);
+    Wr(gAbox, MIC_UAIF6_0, Rd(gAbox, MIC_UAIF6_0) & ~2UL);
+    Wr(gSlif, 0x300, 0);
+    Wr(gSlif, 0x100, 0);
+    Wr(gSlif, 0x114, 0);
+    for (i = 0; i < 3; i++) {
+        Wr(gDmic[i], 0, Rd(gDmic[i], 0) & ~(1UL << 31));
+    }
+    for (i = 0; i < ARRAYSIZE(gMicAbox); i++) {
+        Wr(gAbox, gMicAbox[i].Off, gMicSaved[i]);
+    }
+    Wr(gAbox, MIC_ROUTE1, gMicSavedRoute);
+    Wr(gAbox, MIC_QCH_DIS, gMicSavedQch);
+    Wr(gAbox, MIC_UAIF6_1, gMicSavedU1);
+    Wr(gAbox, MIC_UAIF6_0, gMicSavedU0 & ~2UL);
+    Wr(gCmu, 0x1024, gMicSavedMux);
+    Wr(gCmu, 0x1844, gMicSavedDiv);
+    Wr(gPeric0, GPP4 + 4, Rd(gPeric0, GPP4 + 4) & ~(1UL << GPP4_MICBIAS));   /* MICBIAS1 off */
+    ExReleaseFastMutex(&gLock);
+    SetReg(gMicPdo, L"MicUnderruns", gMicUnderruns);
+    SetReg(gMicPdo, L"MicSkips", gMicSkips);
+}
+
+/*
+ * Windows' capture buffer: Bytes of 48 kHz stereo 32-bit PCM (any IRQL <= DISPATCH_LEVEL). One ring frame per output
+ * frame; the last sample repeated when the ring has none yet, old frames dropped when Windows falls far behind.
+ */
+VOID R8sMicFill(_Out_writes_bytes_(Bytes) PUCHAR Dst, _In_ ULONG Bytes)
+{
+    ULONG pos = MicPos();
+    ULONG avail = (pos + MIC_FRAMES - gMicRd) % MIC_FRAMES;
+
+    if (avail > MIC_FRAMES / 2) {               /* far behind: keep the newest 20 ms */
+        gMicRd = (pos + MIC_FRAMES - 960) % MIC_FRAMES;
+        avail = 960;
+        gMicSkips++;
+    }
+    while (Bytes > 0) {
+        if (gMicPartAt >= 8) {
+            if (avail > 0) {
+                LONG s24 = ((LONG)(gMicBuf[gMicRd * 8] << 8)) >> 8;
+                gMicLast = s24 * 256;
+                gMicRd = (gMicRd + 1) % MIC_FRAMES;
+                avail--;
+            } else {
+                gMicUnderruns++;
+            }
+            RtlCopyMemory(gMicPart, &gMicLast, 4);
+            RtlCopyMemory(gMicPart + 4, &gMicLast, 4);
+            gMicPartAt = 0;
+        }
+        *Dst++ = gMicPart[gMicPartAt++];
+        Bytes--;
     }
 }

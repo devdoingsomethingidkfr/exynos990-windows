@@ -3200,6 +3200,107 @@ CamTest (
 }
 
 //
+// "micpower" in the boot mode (Probe-Wifi.ps1 -Mic): the microphone path's power and clocks for Windows' r8saudio,
+// every boot, after the sound block (SndPowerClocks). Jesvi-iOS's S20 recipe (redwood_exynos_sound.c mic.bus,
+// mic.pd, mic.clk; docs/devices/x1slte/audio.md), which the S20 FE shares (exynos990-r8s_sound.dtsi includes the
+// S20's hubble_sound.dtsi: DMIC1 -> MICBIAS1 gpp4-1, the DMICs on VTS's gpv0). VTS is its own power domain behind
+// CMU_APM's and BUS1's bridges, and its D-TZPC is restored by an SMC; Jesvi: a read of CMU_VTS with any of it off
+// froze the phone, so the order is bridges, domain, SMC, then CMU_VTS. The DMIC converters, the serial LIF and ABOX's
+// capture side are the driver's, while recording.
+//
+#define MIC_CMU_APM     0x15800000
+#define MIC_CMU_BUS1    0x1A400000
+#define MIC_CMU_VTS     0x15500000
+#define MIC_DLL_APM     0x158B0000
+#define MIC_SYS_APM     0x15820000
+#define MIC_VTS_GPIO    0x15580000
+#define MIC_PMU_VTS     0x2D00      // VTS_CONFIGURATION; STATUS +4
+#define MIC_VTS_SMC     0x15410204  // pd-vts need_smc
+
+STATIC VOID
+MicOpen (UINTN Reg)                 // Jesvi's mic_open_reg: a gate on, a Q-channel's clock requested
+{
+  UINT32  Was = R32 (Reg);
+  if ((Reg & 0xFFFF) >= 0x3000) {
+    W32 (Reg, (Was & ~BIT0) | BIT1);
+  } else if ((Reg & 0xFFFF) >= 0x2000) {
+    W32 (Reg, (Was & BIT20) ? (Was | BIT21) : (Was & ~BIT28));
+  }
+}
+
+STATIC VOID
+MicDiv (UINTN Reg, UINT32 Ratio)    // Jesvi's mic_div: the low 9 bits, then BUSY (bit 16) waited
+{
+  W32 (Reg, (R32 (Reg) & ~0x1FFU) | Ratio);
+  SndWait (Reg, BIT16, 0, 1000);
+}
+
+STATIC
+BOOLEAN
+MicPowerForWindows (
+  VOID
+  )
+{
+  STATIC CONST UINT16  Apm[]  = { 0x2010, 0x2044, 0x205C, 0x2064, 0x3060, 0x3078, 0x3080 };
+  STATIC CONST UINT16  Bus1[] = { 0x2034, 0x2084, 0x20B4, 0x3088, 0x30D8, 0x3108 };
+  UINT32               i;
+  UINT64               Ret;
+
+  if (!MapIo (MIC_CMU_APM, 0x4000, L"CMU_APM") || !MapIo (MIC_CMU_BUS1, 0x4000, L"CMU_BUS1") ||
+      !MapIo (MIC_DLL_APM, 0x1000, L"DLL_APM") || !MapIo (MIC_SYS_APM, 0x1000, L"SYSREG_APM") ||
+      !MapIo (PMU_BASE, 0x4000, L"PMU") || !MapIo (SND_CMU, 0x4000, L"CMU_AUD"))
+  {
+    return FALSE;
+  }
+  // 1. the bridges (mic.bus: gates and Q-channels only)
+  for (i = 0; i < ARRAY_SIZE (Apm); i++) {
+    MicOpen (MIC_CMU_APM + Apm[i]);
+  }
+  for (i = 0; i < ARRAY_SIZE (Bus1); i++) {
+    MicOpen (MIC_CMU_BUS1 + Bus1[i]);
+  }
+  // 2. the VTS domain and its D-TZPC (mic.pd)
+  if (!(R32 (PMU_BASE + MIC_PMU_VTS + 4) & 1)) {
+    W32 (PMU_BASE + MIC_PMU_VTS, R32 (PMU_BASE + MIC_PMU_VTS) | 1);
+    SndWait (PMU_BASE + MIC_PMU_VTS + 4, 1, 1, 100000);
+  }
+  if (!(R32 (PMU_BASE + MIC_PMU_VTS + 4) & 1)) {
+    Log (L"mic: the VTS domain does not power on (STATUS %08x)\n", R32 (PMU_BASE + MIC_PMU_VTS + 4));
+    return FALSE;
+  }
+  Ret = R8sSmc (0x82000410ULL, 1, MIC_VTS_SMC, 2);
+  Log (L"mic: VTS domain on, D-TZPC SMC answers %lx\n", Ret);
+  if (!MapIo (MIC_CMU_VTS, 0x4000, L"CMU_VTS") || !MapIo (MIC_VTS_GPIO, 0x1000, L"VTS pinctrl")) {
+    return FALSE;
+  }
+  // 3. the clocks (mic.clk): DLL_APM locked and the VTS bus on it, then 48 kHz / 24 bits as Samsung's vts_s_lif
+  W32 (MIC_DLL_APM + 0x4, 0x726);
+  W32 (MIC_SYS_APM + 0x440, 0x111);
+  SndWait (MIC_SYS_APM + 0x444, 1, 1, 10000);
+  MicDiv (MIC_CMU_APM + 0x640, R32 (MIC_CMU_APM + 0x640) | BIT4);
+  MicDiv (MIC_CMU_APM + 0x1004, R32 (MIC_CMU_APM + 0x1004) | 1);
+  MicDiv (SND_CMU + 0x1818, 15);                       // DIV_CLK_AUD_DMIC0: PLL_AUD0 / 16
+  MicOpen (SND_CMU + 0x2000);                          // CLK_AUD_DMIC0
+  W32 (MIC_CMU_VTS + 0x600, R32 (MIC_CMU_VTS + 0x600) | BIT4);   // VTS_AUD0_USER
+  gBS->Stall (10);
+  MicDiv (MIC_CMU_VTS + 0x1004, 1);                    // MUX_DMIC_AUD: AUD0
+  MicDiv (MIC_CMU_VTS + 0x1804, 5);                    // DIV_DMIC_AUD: / 6
+  MicDiv (MIC_CMU_VTS + 0x180C, 3);                    // DIV_DMIC_AUD_PAD: / 4
+  MicDiv (MIC_CMU_VTS + 0x1808, 3);                    // DIV_DMIC_AUD_DIV2: / 4
+  MicDiv (MIC_CMU_VTS + 0x100C, 1);                    // MUX_SERIAL_LIF: AUD0
+  MicDiv (MIC_CMU_VTS + 0x181C, 7);                    // DIV_SERIAL_LIF: / 8
+  // 4. the main microphone's pins: gpv0-0 the DMIC clock, gpv0-3 its data (function 2, pull-down)
+  GpioFunc (MIC_VTS_GPIO, 0, 2);
+  GpioFunc (MIC_VTS_GPIO, 3, 2);
+  W32 (MIC_VTS_GPIO + 8, (R32 (MIC_VTS_GPIO + 8) & ~(0xFU | (0xFU << 12))) | 1U | (1U << 12));
+  Log (L"mic: AUD DMIC0 div %08x gate %08x; VTS AUD0_USER %08x DMIC_AUD %08x/%08x PAD %08x DIV2 %08x SLIF %08x/%08x; gpv0 %08x\n",
+       R32 (SND_CMU + 0x1818), R32 (SND_CMU + 0x2000), R32 (MIC_CMU_VTS + 0x600), R32 (MIC_CMU_VTS + 0x1004),
+       R32 (MIC_CMU_VTS + 0x1804), R32 (MIC_CMU_VTS + 0x180C), R32 (MIC_CMU_VTS + 0x1808), R32 (MIC_CMU_VTS + 0x100C),
+       R32 (MIC_CMU_VTS + 0x181C), R32 (MIC_VTS_GPIO));
+  return TRUE;
+}
+
+//
 // "campower" in the boot mode (Probe-Wifi.ps1 -Cam): what Windows' r8scam.sys cannot do itself, every boot. The CSIS
 // power domain and its D-TZPC (an SMC: secure firmware), the MIPI receiver rails (LDO5S/LDO6S on the sub PMIC) and
 // the main and front cameras' rails (ACPM: the GPU driver owns ACPM in Windows). The sensors stay in reset with no
@@ -3536,7 +3637,13 @@ R8sProbeMain (
   if (mBootMode) {
     // Every boot: the audio block powered and clocked for Windows' r8saudio (it does ABOX and the amplifiers).
     Log (L"--- sound power/clocks for Windows ---\n");
-    Log (L"sound: %a\n", SndPowerClocks (Ipc) ? "ready" : "FAILED");
+    {
+      BOOLEAN  SndOk = SndPowerClocks (Ipc);
+      Log (L"sound: %a\n", SndOk ? "ready" : "FAILED");
+      if (SndOk && (AsciiStrStr (Mode, "micpower") != NULL)) {
+        Log (L"mic: %a\n", MicPowerForWindows () ? "powered for Windows" : "FAILED");
+      }
+    }
   }
 
   if (!Wifi) {
