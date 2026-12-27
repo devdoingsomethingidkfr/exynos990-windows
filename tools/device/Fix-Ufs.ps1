@@ -31,10 +31,13 @@ try {
         "ls -la '$repo/$From' 2>&1")
     Write-Host $state
     if ($state -notmatch 'from-ok') { throw "$From is not there: nothing changed" }
-    if ($state -match 'target-exists') { throw "$Missing exists already: nothing changed (tell Claude)" }
+    # a folder left empty by an earlier try is fine; one with files in it is not
+    $left = Invoke-PhoneShell "ls -A '$repo/$Missing' 2>/dev/null | wc -l"
+    if ($state -match 'target-exists' -and $left.Trim() -ne "0") { throw "$Missing exists and has files: nothing changed (tell Claude)" }
+    Write-Host ("mounted as: " + (Invoke-PhoneShell "grep ' /tmp/w ' /proc/mounts"))
 
-    $r = Invoke-PhoneShell ("mkdir '$repo/$Missing' && cp '$repo/$From/r8sufs.sys' '$repo/$From/r8sufs.inf' " +
-        "'$repo/$From/r8sufs.cat' '$repo/$Missing/' && sync && echo copied || echo FAILED")
+    $r = Invoke-PhoneShell ("mkdir -p '$repo/$Missing' 2>&1 && cp '$repo/$From/r8sufs.sys' '$repo/$From/r8sufs.inf' " +
+        "'$repo/$From/r8sufs.cat' '$repo/$Missing/' 2>&1 && sync && echo copied || echo FAILED")
     Write-Host "copy: $r"
     if ($r -notmatch 'copied') { throw "copy failed" }
 } finally {
