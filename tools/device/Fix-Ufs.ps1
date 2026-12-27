@@ -10,14 +10,24 @@
 param(
     [string]$Missing = "r8sufs.inf_arm64_30d107e3b84ea9cb",
     [string]$From    = "r8sufs.inf_arm64_cf9082e002db4287",
-    [switch]$RemoveHiberfile    # ntfs-3g falls back to read-only while Windows' hibernation/fast-startup file
+    [switch]$RemoveHiberfile,   # ntfs-3g falls back to read-only while Windows' hibernation/fast-startup file
                                 # says the volume is in use: this deletes hiberfil.sys (Windows makes a new one)
+    [switch]$ClearJournal       # "unclean file system (0, 0)" after a crash: ntfsfix empties NTFS's journal
+                                # (the changes the crash left unfinished) and asks Windows for a disk check
 )
 . "$PSScriptRoot\Common.ps1"
 
 $null = Assert-R8sInRecovery
 $null = Get-PartitionNode "win"
 $repo = "/tmp/w/Windows/System32/DriverStore/FileRepository"
+
+if ($ClearJournal) {
+    $fix = Invoke-PhoneShell ("umount /tmp/w 2>/dev/null; f=`$(command -v ntfsfix || ls /system/bin/ntfsfix 2>/dev/null); " +
+        "if [ -z `"`$f`" ]; then echo NO-NTFSFIX; else `$f /dev/block/by-name/win 2>&1; echo exit=`$?; fi")
+    Write-Host "ntfsfix:`n$fix"
+    if ($fix -match 'NO-NTFSFIX') { throw "TWRP has no ntfsfix: nothing changed (tell Claude)" }
+    if ($fix -notmatch 'exit=0') { throw "ntfsfix failed: nothing else done (tell Claude)" }
+}
 
 $m = Invoke-PhoneShell ("umount /tmp/w 2>/dev/null; mkdir -p /tmp/w; " +
     "if mount -t ntfs3 -o rw /dev/block/by-name/win /tmp/w 2>/tmp/r8s_mnt; then echo ntfs3-rw; " +
