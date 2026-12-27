@@ -13,8 +13,9 @@ set L=S:\r8s-autodrv.txt
 echo === r8s-autodrv %date% %time% === > %L%
 rem every driver run signs with its own certificate: trust all of them (one in each driver folder)
 for /r S:\r8s\drivers %%c in (*.cer) do (
-  certutil -f -addstore Root "%%c" >nul
-  certutil -f -addstore TrustedPublisher "%%c" >nul
+  echo certificate %%c >> %L%
+  certutil -f -addstore Root "%%c" >> %L% 2>&1
+  certutil -f -addstore TrustedPublisher "%%c" >> %L% 2>&1
 )
 pnputil /add-driver "S:\r8s\drivers\*.inf" /subdirs /install >> %L% 2>&1
 set RC=%errorlevel%
