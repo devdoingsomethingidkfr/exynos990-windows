@@ -419,6 +419,67 @@ FinalAction(DEVICE_CONTEXT *Ctx, const char *Why)
 
 /* --- driver ------------------------------------------------------------ */
 
+/* --- processor features every core has (8 cores) -------------------------------------------------
+ * The 8-core UEFI's in-memory kernel patch skips Windows' check that all cores have the same features
+ * (0x3E). The Mongoose M5s have more than the A55s and A76s (ID_AA64ISAR1: JSCVT, FCMA, LRCPC2,
+ * pointer authentication; r8s-park.txt), and Windows then reported the M5's: IsProcessorFeaturePresent(44)
+ * (PF_ARM_V83_JSCVT) said TRUE on a chip whose six other cores lack it. Chromium's V8 (Edge, Brave) used
+ * FJCVTZS and every page crashed on an A55/A76 with STATUS_ILLEGAL_INSTRUCTION (2026-12-27).
+ * Here each core's ID_AA64ISAR0/1_EL1 is read and every feature in SharedUserData->ProcessorFeatures that
+ * not all cores have is turned off (never on). Runs at DriverEntry, before programs start. */
+static ULONG64 gIsar0Min = ~0ULL, gIsar1Min = ~0ULL;
+static ULONG   gFeatCleared, gFeatCores;
+
+static ULONG Field(ULONG64 Reg, ULONG Shift) { return (ULONG)((Reg >> Shift) & 0xF); }
+
+static void
+FixProcessorFeatures(void)
+{
+    static const struct { UCHAR Pf; UCHAR Isar; UCHAR Shift; UCHAR Min; } Map[] = {
+        { 30, 0, 4, 1 },    /* PF_ARM_V8_CRYPTO: AES */
+        { 31, 0, 16, 1 },   /* PF_ARM_V8_CRC32 */
+        { 34, 0, 20, 2 },   /* PF_ARM_V81_ATOMIC: LSE */
+        { 43, 0, 44, 1 },   /* PF_ARM_V82_DP: dot product */
+        { 44, 1, 12, 1 },   /* PF_ARM_V83_JSCVT */
+        { 45, 1, 20, 1 },   /* PF_ARM_V83_LRCPC */
+    };
+    ULONG n = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS), i;
+
+    for (i = 0; i < n; i++) {
+        PROCESSOR_NUMBER pn;
+        GROUP_AFFINITY   aff, old;
+        ULONG64          a, b;
+        ULONG            f;
+
+        if (!NT_SUCCESS(KeGetProcessorNumberFromIndex(i, &pn)))
+            continue;
+        RtlZeroMemory(&aff, sizeof(aff));
+        aff.Group = pn.Group;
+        aff.Mask = (KAFFINITY)1 << pn.Number;
+        KeSetSystemGroupAffinityThread(&aff, &old);
+        a = (ULONG64)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 6, 0));     /* ID_AA64ISAR0_EL1 */
+        b = (ULONG64)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 6, 1));     /* ID_AA64ISAR1_EL1 */
+        KeRevertToUserGroupAffinityThread(&old);
+        gFeatCores++;
+        /* the smallest of each 4-bit field */
+        for (f = 0; f < 64; f += 4) {
+            if (Field(a, f) < Field(gIsar0Min, f))
+                gIsar0Min = (gIsar0Min & ~(0xFULL << f)) | ((ULONG64)Field(a, f) << f);
+            if (Field(b, f) < Field(gIsar1Min, f))
+                gIsar1Min = (gIsar1Min & ~(0xFULL << f)) | ((ULONG64)Field(b, f) << f);
+        }
+    }
+    if (gFeatCores < 2)
+        return;
+    for (i = 0; i < ARRAYSIZE(Map); i++) {
+        ULONG64 reg = Map[i].Isar ? gIsar1Min : gIsar0Min;
+        if (Field(reg, Map[i].Shift) < Map[i].Min && SharedUserData->ProcessorFeatures[Map[i].Pf]) {
+            SharedUserData->ProcessorFeatures[Map[i].Pf] = FALSE;
+            gFeatCleared |= 1u << (Map[i].Pf - 30);
+        }
+    }
+}
+
 NTSTATUS
 DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
@@ -427,6 +488,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 
     RtlInitUnicodeString(&Name, L"KiBugCheckData");
     gBugCheckData = (ULONG_PTR *)MmGetSystemRoutineAddress(&Name);
+    FixProcessorFeatures();
 
     WDF_DRIVER_CONFIG_INIT(&Config, R8sLogDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);
@@ -588,6 +650,18 @@ R8sLogPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Raw, _In_ WDFCMRE
     P = PutStr(P, End, " bytes, bugcheck data ");
     P = PutStr(P, End, (gBugCheckData != NULL) ? "found" : "not exported");
     P = PutStr(P, End, "\r\n");
+    *P = '\0';
+    AppendLine(Ctx, Line, TRUE);
+
+    P = PutStr(Line, End, "[r8slog] processor features on all ");
+    P = PutDec(P, End, gFeatCores);
+    P = PutStr(P, End, " cores: ISAR0 ");
+    P = PutHex(P, End, gIsar0Min, 16);
+    P = PutStr(P, End, " ISAR1 ");
+    P = PutHex(P, End, gIsar1Min, 16);
+    P = PutStr(P, End, "; turned off (PF 30+bit): ");
+    P = PutHex(P, End, gFeatCleared, 4);
+    P = PutStr(P, End, (gFeatCleared & (1u << 14)) ? " (JSCVT off: Edge/Brave pages)\r\n" : "\r\n");
     *P = '\0';
     AppendLine(Ctx, Line, TRUE);
 
